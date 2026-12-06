@@ -1,0 +1,61 @@
+#!/bin/bash
+# 构建 xtv.app —— 自包含：Swift 前端 + Java 解析引擎 + 内置 JRE + mpv 内核
+set -e
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+# 26.0 SDK：SwiftUI 属性 wrapper 非宏版本，兼容纯 CommandLineTools 编译
+export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk
+swift build -c release
+
+APP="$ROOT/build/xtv.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp .build/release/xtv "$APP/Contents/MacOS/xtv"
+cp scripts/Info.plist "$APP/Contents/Info.plist"
+
+# 1. 解析引擎（含 Guard 预解包）
+mkdir -p "$APP/Contents/Resources/sidecar/lib" "$APP/Contents/Resources/sidecar/guard"
+cp sidecar/xtvd.jar "$APP/Contents/Resources/sidecar/"
+cp sidecar/lib/*.jar "$APP/Contents/Resources/sidecar/lib/"
+cp sidecar/guard/guard-spiders.jar "$APP/Contents/Resources/sidecar/guard/"
+
+# 2. 内置 JRE（jlink 精简，免安装 Java）
+if [ ! -x "$ROOT/build/jre/bin/java" ]; then
+  echo "缺少 build/jre，正在生成…"
+  /opt/homebrew/opt/openjdk@17/bin/jlink \
+    --add-modules java.base,java.desktop,java.logging,java.xml,java.naming,java.sql,java.scripting,jdk.crypto.ec,jdk.unsupported,java.management,java.net.http,jdk.jfr,jdk.zipfs,jdk.httpserver \
+    --strip-debug --compress=2 --no-header-files --no-man-pages --output "$ROOT/build/jre"
+fi
+cp -R "$ROOT/build/jre" "$APP/Contents/Resources/jre"
+
+# 3. 内置 mpv 内核（MKV / AVI / RMVB / 全格式兜底）
+if [ ! -x "$ROOT/build/mpv/bin/mpv" ]; then
+  echo "缺少 build/mpv，请先跑 scripts/prepare_mpv.sh"
+  exit 1
+fi
+mkdir -p "$APP/Contents/Resources/bin" "$APP/Contents/Resources/lib"
+cp "$ROOT/build/mpv/bin/mpv" "$APP/Contents/Resources/bin/mpv"
+cp "$ROOT"/build/mpv/lib/*.dylib "$APP/Contents/Resources/lib/"
+
+# 3b. AetherEngine 内核（双层杜比视界 / Atmos）的动态框架与资源
+mkdir -p "$APP/Contents/Frameworks"
+for fw in .build/release/AetherLib*.framework; do
+  [ -d "$fw" ] && cp -R "$fw" "$APP/Contents/Frameworks/"
+done
+for b in .build/release/AetherEngine_*.bundle; do
+  [ -d "$b" ] && cp -R "$b" "$APP/Contents/Resources/"
+done
+# 可执行文件按 @rpath 找 ../Frameworks 里的 AetherLib*
+install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS/xtv" 2>/dev/null || true
+
+# 4. 签名
+codesign --force --deep -s - "$APP" 2>/dev/null || true
+
+# 5. 打包
+cd "$ROOT/build"
+rm -f xtv.zip
+ditto -c -k --sequesterRsrc --keepParent xtv.app xtv.zip
+
+echo "✅ app: $APP"
+echo "✅ zip: $ROOT/build/xtv.zip  ($(du -sh "$ROOT/build/xtv.zip" | cut -f1))"

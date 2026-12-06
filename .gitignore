@@ -1,0 +1,14 @@
+# 构建产物
+build/
+.build/
+*.zip
+*.app
+
+# macOS
+.DS_Store
+.SwiftPM/
+DerivedData/
+xcuserdata/
+
+# 爬虫运行时生成的站点域名配置（含真实源地址，不公开）
+sidecar/null/

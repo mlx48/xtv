@@ -1,0 +1,837 @@
+import AppKit
+import AVKit
+import AVFoundation
+
+// MARK: - 播放内核选择
+
+enum PlayerEngine: String, CaseIterable, Identifiable {
+    case auto, system, mpv, aether
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "自动"
+        case .system: return "系统内核（AVFoundation）"
+        case .mpv: return "mpv 内核（MKV/AVI/全能）"
+        case .aether: return "AetherEngine（双层杜比视界 / Atmos）"
+        }
+    }
+    var short: String {
+        switch self {
+        case .auto: return "自动"
+        case .system: return "系统"
+        case .mpv: return "mpv"
+        case .aether: return "Aether·杜比"
+        }
+    }
+}
+
+// MARK: - 外部播放器
+
+struct ExternalPlayer: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let bundleID: String
+    var appURL: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) }
+    var installed: Bool { appURL != nil }
+
+    static let known: [ExternalPlayer] = [
+        .init(id: "vlc", name: "VLC", bundleID: "org.videolan.vlc"),
+        .init(id: "iina", name: "IINA", bundleID: "com.colliderli.iina"),
+        .init(id: "infuse", name: "Infuse", bundleID: "com.firecore.infuse"),
+        .init(id: "movist", name: "Movist Pro", bundleID: "com.movist.MovistPro"),
+        .init(id: "quicktime", name: "QuickTime", bundleID: "com.apple.QuickTimePlayerX")
+    ]
+
+    static var installedList: [ExternalPlayer] { known.filter { $0.installed } }
+
+    /// 用指定播放器打开地址；能透传请求头时一并带上
+    func open(url: String, headers: [String: String]) {
+        guard let appURL = appURL else { return }
+        let ua = headers["User-Agent"] ?? Net.ua
+        let referer = headers["Referer"]
+
+        switch id {
+        case "vlc":
+            let bin = appURL.appendingPathComponent("Contents/MacOS/VLC")
+            if FileManager.default.isExecutableFile(atPath: bin.path) {
+                let p = Process()
+                p.executableURL = bin
+                var a = ["--http-user-agent=\(ua)", "--no-video-title-show"]
+                if let r = referer { a.append("--http-referrer=\(r)") }
+                a.append(url)
+                p.arguments = a
+                try? p.run()
+                return
+            }
+        case "iina":
+            let bin = appURL.appendingPathComponent("Contents/MacOS/IINA")
+            if FileManager.default.isExecutableFile(atPath: bin.path) {
+                let p = Process()
+                p.executableURL = bin
+                var fields = ["User-Agent: \(ua)"]
+                if let r = referer { fields.append("Referer: \(r)") }
+                p.arguments = ["--no-stdin", "--mpv-http-header-fields=\(fields.joined(separator: ","))", url]
+                try? p.run()
+                return
+            }
+        default:
+            break
+        }
+
+        // 其余播放器：交给系统按 URL 打开
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        NSWorkspace.shared.open([URL(string: url)!], withApplicationAt: appURL, configuration: cfg)
+    }
+}
+
+// MARK: - 播放实时信息
+
+struct MPVTrack: Identifiable {
+    let id: Int
+    let type: String      // video / audio / sub
+    let lang: String
+    let title: String
+    let codec: String
+    let selected: Bool
+}
+
+struct MPVInfo {
+    var videoBitrate: Double = 0
+    var audioBitrate: Double = 0
+    var cacheSpeed: Double = 0
+    var videoWidth: Int = 0
+    var videoHeight: Int = 0
+    var videoCodec: String = ""
+    var hdr: String = "—"
+    var tracks: [MPVTrack] = []
+
+    var audioTracks: [MPVTrack] { tracks.filter { $0.type == "audio" } }
+    var subTracks: [MPVTrack] { tracks.filter { $0.type == "sub" } }
+}
+
+// MARK: - 内置 mpv 内核
+
+final class MPVEngine {
+    static let shared = MPVEngine()
+    private var process: Process?
+    var pid: Int32 { (process?.isRunning ?? false) ? (process?.processIdentifier ?? 0) : 0 }
+    /// 最近一次 mpv 退出码（-1 表示还没退出）
+    private(set) var lastExit: Int32 = -1
+    /// IPC 轮询到的播放进度 / 总时长（秒）
+    private(set) var pos: Double = 0
+    private(set) var duration: Double = 0
+    private var pollTask: Task<Void, Never>?
+    static var ipcPath: String {
+        (NSTemporaryDirectory() as NSString).appendingPathComponent("xtv-mpv-ipc-\(ProcessInfo.processInfo.processIdentifier).sock")
+    }
+    /// 上一次退出是不是自然播完（End of file），用于自动连播
+    var exitWasEOF: Bool {
+        (try? String(contentsOfFile: Self.logPath, encoding: .utf8))?.contains("Exiting... (End of file)") ?? false
+    }
+    private(set) var lastURL: String = ""
+    private static var _doviCache: (url: String, dovi: Bool)?
+    var onExit: ((Int32, String) -> Void)?
+    /// mpv 自己的日志，出问题时能查到真实原因
+    static var logPath: String {
+        (NSTemporaryDirectory() as NSString).appendingPathComponent("xtv-mpv-\(ProcessInfo.processInfo.processIdentifier).log")
+    }
+
+    /// 可执行文件位置：优先 app 内，其次 brew（开发态）
+    static func binaryURL() -> URL? {
+        var candidates: [String] = []
+        if let r = Bundle.main.resourceURL?.path { candidates.append(r + "/bin/mpv") }
+        candidates.append("/opt/homebrew/bin/mpv")
+        candidates.append("/usr/local/bin/mpv")
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+    }
+
+    static func libDir() -> String? {
+        guard let r = Bundle.main.resourceURL?.path else { return nil }
+        let d = r + "/lib"
+        return FileManager.default.fileExists(atPath: d) ? d : nil
+    }
+
+    static var available: Bool { binaryURL() != nil }
+
+    func play(url: String, title: String, headers: [String: String], startAt: Double = 0, subFile: String? = nil) throws {
+        stop()
+        try? FileManager.default.removeItem(atPath: Self.logPath)
+        try? FileManager.default.removeItem(atPath: Self.ipcPath)
+        pos = 0; duration = 0
+        guard let bin = Self.binaryURL() else {
+            throw NSError(domain: "xtv.mpv", code: 1, userInfo: [NSLocalizedDescriptionKey: "未找到 mpv 内核"])
+        }
+        let p = Process()
+        p.executableURL = bin
+
+        var args = [
+            "--no-config",
+            "--force-window=yes",
+            "--autofit-larger=100%x100%",
+            "--keep-open=no",
+            "--osc=yes",
+            "--title=\(title)",
+            "--msg-level=all=v",
+            "--log-file=\(Self.logPath)",
+            "--input-ipc-server=\(Self.ipcPath)"
+        ]
+        if startAt > 1 { args.append("--start=\(Int(startAt))") }
+        if let sub = subFile, FileManager.default.fileExists(atPath: sub) {
+            args.append("--sub-file=\(sub)")
+            args.append("--sub-auto=fuzzy")
+        }
+        var fields: [String] = []
+        fields.append("User-Agent: \(headers["User-Agent"] ?? Net.ua)")
+        if let r = headers["Referer"] { fields.append("Referer: \(r)") }
+        if let o = headers["Origin"] { fields.append("Origin: \(o)") }
+        args.append("--http-header-fields=\(fields.joined(separator: ","))")
+        args.append(url)
+
+        p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        if let lib = Self.libDir() { env["DYLD_FALLBACK_LIBRARY_PATH"] = lib }
+        env["LC_ALL"] = "en_US.UTF-8"
+        p.environment = env
+        lastExit = -1
+        p.terminationHandler = { [weak self] proc in
+            let status = proc.terminationStatus
+            DispatchQueue.main.async {
+                guard let self, self.process === proc else { return }  // 已被新播放替换，忽略
+                self.lastExit = status
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    guard self.process === proc else { return }
+                    self.onExit?(status, Self.tailLog())
+                }
+            }
+        }
+        try p.run()
+        process = p
+        lastURL = url
+        startPolling()
+    }
+
+    func stop() {
+        pollTask?.cancel(); pollTask = nil
+        if let p = process, p.isRunning { p.terminate() }
+        process = nil
+    }
+
+    /// 每 4 秒经 IPC 问一次进度，供历史续播使用
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task.detached { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard let self, self.process?.isRunning == true else { return }
+                if let v = Self.ipcQuery("time-pos"), v > 0 { self.pos = v }
+                if let v = Self.ipcQuery("duration"), v > 0 { self.duration = v }
+            }
+        }
+    }
+
+    /// 向 mpv 的 Unix socket 发一条 get_property，返回数值
+    static func ipcQuery(_ prop: String) -> Double? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let path = ipcPath
+        guard path.utf8.count < 100 else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+            path.withCString { src in
+                strncpy(dst.bindMemory(to: CChar.self).baseAddress!, src, 99)
+            }
+        }
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else { return nil }
+        let req = "{\"command\":[\"get_property\",\"\(prop)\"]}\n"
+        req.withCString { _ = write(fd, $0, strlen($0)) }
+        var buf = [CChar](repeating: 0, count: 512)
+        let n = read(fd, &buf, 511)
+        guard n > 0 else { return nil }
+        buf[Int(n)] = 0
+        let s = String(cString: buf)
+        guard let d = s.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        if let v = o["data"] as? Double { return v }
+        if let v = o["data"] as? Int { return Double(v) }
+        return nil
+    }
+
+    /// 发 get_property，返回 data 原始 JSON 对象（字典/数组/标量均可，支持大响应）
+    static func ipcGet(_ prop: String) -> Any? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let path = ipcPath
+        guard path.utf8.count < 100 else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+            path.withCString { src in
+                strncpy(dst.bindMemory(to: CChar.self).baseAddress!, src, 99)
+            }
+        }
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else { return nil }
+        let req = "{\"command\":[\"get_property\",\"\(prop)\"]}\n"
+        req.withCString { _ = write(fd, $0, strlen($0)) }
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            data.append(contentsOf: buf[0..<n])
+            if n < buf.count { break }
+        }
+        guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return o["data"]
+    }
+
+    /// 采集播放实时信息（码率/音轨/字幕/速度/分辨率/HDR），供信息面板显示
+    static func fetchInfo() -> MPVInfo {
+        var info = MPVInfo()
+
+        if let arr = ipcGet("track-list") as? [[String: Any]] {
+            for t in arr {
+                let type = t["type"] as? String ?? ""
+                let track = MPVTrack(
+                    id: t["id"] as? Int ?? 0,
+                    type: type,
+                    lang: t["lang"] as? String ?? "",
+                    title: t["title"] as? String ?? "",
+                    codec: t["codec"] as? String ?? "",
+                    selected: t["selected"] as? Bool ?? false)
+                info.tracks.append(track)
+                if type == "video" && track.selected { info.videoCodec = track.codec }
+            }
+        }
+        if let d = ipcGet("video-bitrate") as? Double { info.videoBitrate = d }
+        else if let d = ipcGet("packet-video-bitrate") as? Double { info.videoBitrate = d }
+        if let d = ipcGet("audio-bitrate") as? Double { info.audioBitrate = d }
+        else if let d = ipcGet("packet-audio-bitrate") as? Double { info.audioBitrate = d }
+        if let d = ipcGet("cache-speed") as? Double { info.cacheSpeed = d }
+
+        if let v = ipcGet("video-params") as? [String: Any] {
+            info.videoWidth = v["w"] as? Int ?? 0
+            info.videoHeight = v["h"] as? Int ?? 0
+            let gamma = v["gamma"] as? String ?? ""
+            let prim = v["primaries"] as? String ?? ""
+            let peak = v["sig-peak"] as? Double ?? 0
+            if gamma == "pq" && prim.contains("2020") {
+                if Self.doviDetected() {
+                    info.hdr = "杜比视界 DV (PQ)"
+                } else {
+                    info.hdr = peak > 0 ? "HDR10 · \(Int(peak))nit" : "HDR10"
+                }
+            } else if gamma == "hlg" {
+                info.hdr = "HLG"
+            } else {
+                info.hdr = "SDR"
+            }
+        }
+        return info
+    }
+
+    /// 从 mpv 日志检测是否在解杜比视界 RPU（按当前 URL 缓存，避免每秒读文件）
+    static func doviDetected() -> Bool {
+        let url = shared.lastURL
+        if let c = _doviCache, c.url == url { return c.dovi }
+        let log = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+        let dovi = log.lowercased().contains("dovi") || log.lowercased().contains("dolby vision")
+        _doviCache = (url, dovi)
+        return dovi
+    }
+
+    /// 向 mpv 的 IPC socket 发任意命令（如 sub-add 加载弹幕）
+    static func sendCommand(_ cmd: [String]) {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let path = ipcPath
+        guard path.utf8.count < 100 else { return }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+            path.withCString { src in
+                strncpy(dst.bindMemory(to: CChar.self).baseAddress!, src, 99)
+            }
+        }
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else { return }
+        let obj: [String: Any] = ["command": cmd]
+        guard let d = try? JSONSerialization.data(withJSONObject: obj),
+              let s = String(data: d, encoding: .utf8) else { return }
+        let req = s + "\n"
+        req.withCString { _ = write(fd, $0, strlen($0)) }
+    }
+
+    /// 取 mpv 日志里最有价值的几行错误
+    static func tailLog() -> String {
+        guard let t = try? String(contentsOfFile: logPath, encoding: .utf8) else { return "" }
+        let bad = t.split(separator: "\n").filter {
+            $0.contains("[e]") && !$0.contains("AVOption")
+        }
+        var seen = Set<String>()
+        let uniq = bad.filter { seen.insert(String($0.drop(while: { $0 != "]" }))).inserted }
+        return uniq.suffix(3).map { line -> String in
+            if let r = line.range(of: "][e]") { return String(line[r.upperBound...]) }
+            return String(line)
+        }.joined(separator: "\n")
+    }
+}
+
+// MARK: - 播放窗口
+
+@MainActor
+final class PlayerWindow: NSObject, NSWindowDelegate {
+    static let shared = PlayerWindow()
+
+    private var window: NSWindow?
+    private var player: AVPlayer?
+    private var playerView: AVPlayerView?
+    private var statusObserver: NSKeyValueObservation?
+    private var currentURL = ""
+    private var currentTitle = ""
+    private var currentHeaders: [String: String] = [:]
+    private var enginePicker: NSPopUpButton?
+    /// 播放失败时回报给主窗口（状态栏 / 弹窗），避免窗口静默消失
+    var onFailure: ((String) -> Void)?
+    /// 最近一次失败原因（自动换线路时读取）
+    private(set) var lastFailure = ""
+    /// 用户主动关掉播放窗口
+    private(set) var userClosed = false
+    /// 当前这次播放实际用的内核
+    private var activeEngine: PlayerEngine = .mpv
+    private var currentStartAt: Double = 0
+    /// 当前弹幕文件路径（mpv 内核生效）
+    private var currentDanmaku: String = UserDefaults.standard.string(forKey: SettingsKey.danmaku) ?? ""
+
+    /// 默认内核（设置面板里改，auto 表示按格式判断）
+    var preferredEngine: PlayerEngine {
+        get { PlayerEngine(rawValue: UserDefaults.standard.string(forKey: SettingsKey.defaultEngine) ?? "auto") ?? .auto }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: SettingsKey.defaultEngine) }
+    }
+
+    private var autoFallback: Bool {
+        UserDefaults.standard.object(forKey: SettingsKey.autoFallback) as? Bool ?? true
+    }
+
+    /// 播放并等待结果：true = 真的出画面了；false = 失败（原因见 lastFailure）
+    /// 供 Store 自动换线路使用。
+    func playAndWait(url: String, title: String, headers: [String: String], engine: PlayerEngine? = nil, startAt: Double = 0) async -> Bool {
+        lastFailure = ""
+        userClosed = false
+        play(url: url, title: title, headers: headers, engine: engine, startAt: startAt)
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if userClosed { lastFailure = "已关闭播放"; return false }
+            if !lastFailure.isEmpty { return false }
+            if activeEngine == .aether {
+                if let e = AetherKit.shared.engine {
+                    if e.state == .playing || e.state == .paused {
+                        let vis = await MainActor.run { window?.isVisible ?? false }
+                        if vis { return true }
+                    }
+                    if case .error(let m) = e.state { lastFailure = m; return false }
+                }
+            } else if activeEngine == .mpv {
+                if MPVEngine.shared.pid > 0 {
+                    if Self.mpvStarted() { return true }
+                } else if MPVEngine.shared.lastExit == 0 {
+                    // mpv 正常退出 = 用户看完/主动关掉，不算失败
+                    return true
+                }
+            } else if let item = player?.currentItem, item.status == .readyToPlay {
+                let vis = await MainActor.run { window?.isVisible ?? false }
+                if vis { return true }
+            }
+        }
+        if lastFailure.isEmpty { lastFailure = "等了 20 秒没有出画面" }
+        return false
+    }
+
+    /// mpv 是否已经建立视频/音频输出
+    static func mpvStarted() -> Bool {
+        guard let t = try? String(contentsOfFile: MPVEngine.logPath, encoding: .utf8) else { return false }
+        if t.contains("Exiting...") { return false }
+        return t.contains("VO: [") || t.contains("AO: [")
+    }
+
+    func play(url: String, title: String, headers: [String: String], engine: PlayerEngine? = nil, startAt: Double = 0) {
+        // NSWindow / AVPlayer 必须在主线程创建，否则 AppKit 直接抛异常崩溃
+        if !Thread.isMainThread {
+            DispatchQueue.main.sync { self.play(url: url, title: title, headers: headers, engine: engine, startAt: startAt) }
+            return
+        }
+        currentStartAt = startAt
+        guard let u = URL(string: url.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        currentURL = url
+        currentTitle = title
+        currentHeaders = headers
+        lastFailure = ""
+        userClosed = false
+
+        let chosen = engine ?? (preferredEngine == .auto ? .auto : preferredEngine)
+        if chosen == .aether {
+            playWithAether(u)
+        } else if chosen == .mpv || (chosen == .auto && Self.isMPVOnly(url)) {
+            playWithMPV()
+        } else {
+            playWithSystem(u)
+        }
+    }
+
+    // MARK: AetherEngine 内核（双层杜比）
+
+    private func playWithAether(_ u: URL) {
+        assert(Thread.isMainThread, "playWithAether 必须主线程")
+        guard AetherKit.available else {
+            lastFailure = "AetherEngine 不可用"
+            onFailure?("AetherEngine 不可用，已退回 mpv")
+            playWithMPV()
+            return
+        }
+        activeEngine = .aether
+        MPVEngine.shared.stop()
+        player?.pause()
+        if window == nil { buildWindow() }
+        window?.contentView = AetherKit.shared.view
+        window?.title = currentTitle
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let headers = currentHeaders
+        let start = currentStartAt
+        Task { @MainActor in
+            do {
+                try await AetherKit.shared.load(url: u, headers: headers, startAt: start)
+            } catch {
+                let msg = "AetherEngine 播放失败：\(error.localizedDescription)"
+                self.lastFailure = msg
+                self.showErrorOverlay(msg)
+                self.onFailure?(msg)
+                LogStore.shared.error("播放", "AetherEngine", msg)
+            }
+        }
+    }
+
+    /// 判断 AVFoundation 吃不吃得下
+    static func isMPVOnly(_ url: String) -> Bool {
+        let s = url.lowercased()
+        let exts = [".mkv", ".avi", ".rmvb", ".rmvb", ".flv", ".wmv", ".m2ts", ".iso", ".divx", ".m4v?rmvb"]
+        if exts.contains(where: { s.contains($0) }) { return true }
+        return false
+    }
+
+    // MARK: 系统内核
+
+    private func playWithSystem(_ u: URL) {
+        assert(Thread.isMainThread, "playWithSystem 必须主线程")
+        activeEngine = .system
+        MPVEngine.shared.stop()
+        var h = currentHeaders
+        if h["User-Agent"] == nil { h["User-Agent"] = Net.ua }
+        let opts: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": h]
+        let asset = AVURLAsset(url: u, options: opts)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 8
+
+        if let p = player {
+            p.replaceCurrentItem(with: item)
+            p.play()
+        } else {
+            let p = AVPlayer(playerItem: item)
+            p.appliesMediaSelectionCriteriaAutomatically = true
+            player = p
+            let pv = AVPlayerView()
+            pv.player = p
+            pv.controlsStyle = .floating
+            pv.allowsPictureInPicturePlayback = true
+            playerView = pv
+        }
+        if window == nil { buildWindow() }
+        window?.contentView = playerView
+        window?.title = currentTitle
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        statusObserver?.invalidate()
+        statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if item.status == .failed {
+                    let msg = item.error?.localizedDescription ?? "未知错误"
+                    // 自动模式下系统内核失败 → 无提示降级到 mpv
+                    if self.preferredEngine == .auto, self.autoFallback, MPVEngine.available {
+                        self.playWithMPV()
+                    } else {
+                        self.showErrorOverlay("播放失败：\(msg)\n\(u.absoluteString.prefix(120))")
+                        self.lastFailure = msg
+                        self.onFailure?("播放失败：\(msg)")
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: mpv 内核
+
+    private func playWithMPV() {
+        assert(Thread.isMainThread, "playWithMPV 必须主线程")
+        activeEngine = .mpv
+        player?.pause()
+        window?.orderOut(nil)
+        MPVEngine.shared.onExit = { [weak self] status, log in
+            guard status != 0 else { return }
+            var why = "这条线路的地址播不了（mpv \(status)）"
+            if log.contains("inflate returned error") || log.contains("png_pipe") {
+                why = "这条线路把视频伪装成图片下发，本机解不开，换一条线路"
+            } else if log.contains("403") || log.contains("Forbidden") {
+                why = "地址被服务器拒绝（403），换一条线路"
+            } else if log.contains("404") {
+                why = "地址已失效（404），换一条线路"
+            } else if log.contains("Not detecting m3u8") {
+                why = "这条线路返回的不是有效视频流，换一条线路"
+            }
+            self?.lastFailure = why
+            self?.onFailure?(why + (log.isEmpty ? "" : "\n\n" + log))
+        }
+        do {
+            try MPVEngine.shared.play(url: currentURL, title: currentTitle, headers: currentHeaders, startAt: currentStartAt, subFile: currentDanmaku.isEmpty ? nil : currentDanmaku)
+            // 关键：mpv 是独立进程，必须把本 app 重新激活，否则它的窗口会藏在别的窗口后面
+            NSApp.activate(ignoringOtherApps: true)
+            watchMPVWindow()
+            // mpv 窗口是独立进程窗口，标题栏按钮点不到，用悬浮信息面板承载音轨/字幕/码率/弹幕
+            PlaybackInfoPanel.shared.show()
+        } catch {
+            // mpv 再失败就退回系统，并提示
+            if let u = URL(string: currentURL) {
+                playWithSystem(u)
+                showErrorOverlay("mpv 内核启动失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: 窗口
+
+    private func buildWindow() {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 660),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
+        w.contentView = playerView
+        w.titlebarAppearsTransparent = true
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        w.center()
+        w.minSize = NSSize(width: 480, height: 300)
+        window = w
+        installAccessory(on: w)
+    }
+
+    /// 标题栏右侧：内核切换 + 外部播放器
+    private func installAccessory(on w: NSWindow) {
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.spacing = 8
+
+        let picker = NSPopUpButton(frame: .zero, pullsDown: false)
+        picker.addItems(withTitles: PlayerEngine.allCases.map { $0.short })
+        picker.selectItem(at: PlayerEngine.allCases.firstIndex(of: preferredEngine) ?? 0)
+        picker.target = self
+        picker.action = #selector(engineChanged(_:))
+        picker.controlSize = .small
+        enginePicker = picker
+        stack.addArrangedSubview(picker)
+
+        let ext = NSPopUpButton(frame: .zero, pullsDown: false)
+        ext.addItem(withTitle: "用其他播放器")
+        let list = ExternalPlayer.installedList
+        if list.isEmpty {
+            ext.menu?.addItem(NSMenuItem(title: "未检测到 VLC / IINA / Infuse", action: nil, keyEquivalent: ""))
+        } else {
+            ext.menu?.addItem(.separator())
+            for p in list {
+                let it = NSMenuItem(title: p.name, action: #selector(openExternal(_:)), keyEquivalent: "")
+                it.target = self
+                it.representedObject = p.id
+                ext.menu?.addItem(it)
+            }
+        }
+        ext.controlSize = .small
+        stack.addArrangedSubview(ext)
+
+        let copy = NSButton(title: "复制链接", target: self, action: #selector(copyLink))
+        copy.controlSize = .small
+        copy.bezelStyle = .rounded
+        stack.addArrangedSubview(copy)
+
+        let dm = NSButton(title: "弹幕", target: self, action: #selector(pickDanmaku))
+        dm.controlSize = .small
+        dm.bezelStyle = .rounded
+        dm.toolTip = "加载本地 .ass / .srt 弹幕字幕（mpv 内核）"
+        stack.addArrangedSubview(dm)
+
+        let info = NSButton(title: "信息", target: self, action: #selector(toggleInfo))
+        info.controlSize = .small
+        info.bezelStyle = .rounded
+        info.toolTip = "码率 / 音轨 / 字幕 / 下载速度 / 杜比视界"
+        stack.addArrangedSubview(info)
+
+        let vc = NSViewController()
+        vc.view = stack
+        let acc = NSTitlebarAccessoryViewController()
+        acc.view = stack
+        acc.layoutAttribute = .right
+        w.addTitlebarAccessoryViewController(acc)
+    }
+
+    @objc private func engineChanged(_ sender: NSPopUpButton) {
+        let e = PlayerEngine.allCases[sender.indexOfSelectedItem]
+        preferredEngine = e
+        play(url: currentURL, title: currentTitle, headers: currentHeaders, engine: e == .auto ? .auto : e)
+    }
+
+    @objc private func toggleInfo() {
+        PlaybackInfoPanel.shared.toggle()
+    }
+
+    @objc private func openExternal(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String,
+              let p = ExternalPlayer.known.first(where: { $0.id == id }) else { return }
+        p.open(url: currentURL, headers: currentHeaders)
+    }
+
+    @objc private func copyLink() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(currentURL, forType: .string)
+    }
+
+    /// 选择弹幕文件：mpv 内核直接热加载，其他内核切到 mpv 重播
+    @objc func pickDanmaku() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "ass")!, .init(filenameExtension: "srt")!]
+        panel.allowsMultipleSelection = false
+        panel.message = "选择弹幕字幕文件（.ass / .srt）"
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            guard let self else { return }
+            self.currentDanmaku = url.path
+            UserDefaults.standard.set(url.path, forKey: SettingsKey.danmaku)
+            if self.activeEngine == .mpv, MPVEngine.shared.pid > 0 {
+                MPVEngine.sendCommand(["sub-add", url.path, "select"])
+                self.onFailure?("已加载弹幕：\(url.lastPathComponent)")
+            } else {
+                // 不是 mpv 内核：切到 mpv 带上弹幕重新播
+                self.preferredEngine = .mpv
+                self.play(url: self.currentURL, title: self.currentTitle, headers: self.currentHeaders, engine: .mpv)
+                self.onFailure?("已切到 mpv 内核并加载弹幕：\(url.lastPathComponent)")
+            }
+        }
+    }
+
+    /// 按片名+集数从弹幕 API 拉取弹幕并热加载（不阻塞播放）
+    func loadDanmaku(vodName: String, episode: String) {
+        guard let api = UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI),
+              !api.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        Task { @MainActor in
+            guard let ass = try? await DanmakuClient.fetchAss(base: api, fileName: vodName, episode: episode) else {
+                LogStore.shared.warn("弹幕", vodName, "未匹配到弹幕")
+                return
+            }
+            if self.activeEngine == .mpv, MPVEngine.shared.pid > 0 {
+                MPVEngine.sendCommand(["sub-add", ass, "select"])
+                LogStore.shared.info("弹幕", vodName, "已加载 \(episode)")
+            }
+        }
+    }
+
+    /// mpv 窗口是独立进程的窗口，起播后要确保它被带到最前面；
+    /// 若 12 秒内都没出现窗口（或进程已退出），把 mpv 日志末尾报给用户，而不是静默。
+    private func watchMPVWindow() {
+        let deadline = Date().addingTimeInterval(12)
+        func tick() {
+            let pid = MPVEngine.shared.pid
+            let visible = pid > 0 && Self.mpvHasWindow(pid: pid)
+            if visible {
+                Self.bringMPVToFront(pid: pid)
+                return
+            }
+            if Date() > deadline {
+                let tail = MPVEngine.tailLog()
+                let why = MPVEngine.tailLog().contains("inflate") ? "这条线路把视频伪装成图片下发，本机解不开" : "没有出画面，地址可能已失效"
+                lastFailure = why
+                onFailure?(why + (tail.isEmpty ? "" : "\n\n" + tail))
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { tick() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { tick() }
+    }
+
+    static func mpvHasWindow(pid: Int32) -> Bool {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.contains { ($0[kCGWindowOwnerPID as String] as? Int32) == pid }
+    }
+
+    static func bringMPVToFront(pid: Int32) {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+        app.activate(options: [.activateAllWindows])
+    }
+
+    static func mpvLogTail() -> String {
+        guard let t = try? String(contentsOfFile: MPVEngine.logPath, encoding: .utf8) else { return "（无 mpv 日志）" }
+        let lines = t.split(separator: "\n").filter { !$0.hasPrefix("[") || $0.contains("error") || $0.contains("Failed") }
+        return lines.suffix(4).joined(separator: "\n")
+    }
+
+    private func showErrorOverlay(_ text: String) {
+        guard let pv = window?.contentView else { return }
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.textColor = .white
+        label.backgroundColor = .clear
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        pv.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: pv.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: pv.centerYAnchor),
+            label.widthAnchor.constraint(lessThanOrEqualTo: pv.widthAnchor, multiplier: 0.8)
+        ])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { label.removeFromSuperview() }
+    }
+
+    func stop() {
+        player?.pause()
+        AetherKit.shared.stop()
+        window?.orderOut(nil)
+        MPVEngine.shared.stop()
+        PlaybackInfoPanel.shared.hide()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        userClosed = true
+        player?.pause()
+        AetherKit.shared.pause()
+    }
+}

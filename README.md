@@ -1,0 +1,146 @@
+# xtv
+
+macOS 上的原生 TVBox 播放器。导入 TVBox 配置 json，侧栏选站点或直播源，浏览、搜索、选集、播放。
+
+**自包含**：不依赖 Docker、不依赖外部 Java、不依赖 mpv 安装，整个 app 拷到别的 Mac 直接能跑。
+
+## 启动状态
+
+首次启动是白板：只有一行输入框，粘贴 TVBox 配置 json 链接即可（也支持选择本地 json 文件）。不内置任何源。
+
+## 功能
+
+| 能力 | 状态 |
+| --- | --- |
+| 导入 TVBox 配置 json（在线 / 本地） | ✅ |
+| 站点列表、分类浏览、搜索、分页 | ✅ |
+| 详情页、多线路、选集 | ✅ |
+| 直播源（m3u / txt） | ✅ |
+| jar 爬虫（普通站点） | ✅ |
+| jar 爬虫（Guard 加密源，共 98 站点） | ✅ 预解包，随包分发 |
+| 系统播放内核 AVFoundation（HLS / MP4 / TS，HDR10 / Dolby Vision / EAC3 硬件解码） | ✅ |
+| mpv 内核（MKV / AVI / RMVB / FLV / 全格式，自带解码器与字幕渲染） | ✅ |
+| 调用第三方播放器（VLC / IINA / Infuse / Movist / QuickTime） | ✅ |
+| 网盘登录（夸克 / UC / 115 / 百度），扫码后自动提取 Cookie | ✅ |
+| 原生 Emby 客户端（用户名 / 密码 / 端口 / HTTPS，浏览、搜索、选集、播放） | ✅ |
+| 聚合搜索（全站并行 + 同名合并 + 源健康度） | ✅ |
+| 观看历史、断点续播、自动连播 | ✅ |
+| 播放信息面板（码率 / 音轨切换 / 字幕切换 / 下载速度 / 杜比视界点亮） | ✅ |
+| 弹幕（自定义弹幕 API，自动匹配加载） | ✅ |
+| 设置面板（源 / 播放 / 界面 / 网盘 / 数据 / 引擎 / 关于） | ✅ |
+
+## 设置面板
+
+工具栏齿轮（或首屏右上角）打开，七个分区：
+
+- **配置源**：源列表、单源刷新、添加、站点与直播源统计
+- **播放**：默认内核（自动 / 系统 / mpv）、是否自动降级、默认外部播放器
+- **界面**：卡片大小（紧凑 / 标准 / 大）、网格或横向列表、封面角标开关，改完即时生效
+- **网盘**：四个网盘的 Cookie 状态、登录、清除
+- **数据**：缓存占用、一键清爬虫缓存 / 网盘登录信息 / 全部配置源
+- **引擎**：运行状态、端口、打开日志、重启引擎
+- **关于**：版本、架构、组件版本
+
+## 播放内核怎么选
+
+默认 **自动**：先交给系统内核，遇到 MKV 等封装或播放失败时自动降级到内置 mpv。
+播放窗口标题栏可手动切换内核，也可「用其他播放器」把当前链接丢给已安装的第三方播放器，或复制链接。
+选集按钮右键同样有这几个选项。
+
+系统内核在 Apple Silicon 上走硬件解码，功耗和画质都优于软件解码；mpv 内核用于兜底，代价是 CPU 解码、功耗略高。
+
+## Emby 客户端
+
+侧栏「Emby」下新增服务器，填服务器地址（可带端口与 http/https）、用户名、密码即可登录，浏览媒体库（电影 / 剧集 / 动漫等分类）、搜索、选集、播放。
+
+- 登录走 Emby 的 `AuthenticateByName`，拿到 token 后统一用 `X-Emby-Token` 头请求。
+- 播放地址优先取直链 `DirectStreamUrl`，其次 `TranscodingUrl`，兜底 `?static=true`。
+- **Emby 播放强制走 mpv 内核**：Emby 大量片源是 HEVC / 杜比视界（DV Profile），系统 AVFoundation 解不动会出现"只有声音没画面"，mpv 自带解码器可正常渲染。
+- 海报等图片统一走 `?api_key=<token>` 鉴权。
+
+## 播放信息面板
+
+mpv 播放时自动在屏幕右侧弹出悬浮信息面板（交互参考 SenPlayer）：
+
+- 视频 / 音频码率、分辨率、编码、动态范围（HDR10 / HLG / 杜比视界 DV / SDR）
+- 实时下载速度（cache-speed）
+- 音轨列表（点击切换 `aid`）、字幕开关（切换 / 关闭 `sid`）
+- 本地弹幕按钮（加载 `.ass` / `.srt`）
+
+数据通过 mpv 的 IPC（`get_property`）实时读取，面板用 NSPanel 置顶悬浮，不影响播放窗口。
+
+## 弹幕
+
+支持自定义弹幕 API。播放成功后在后台异步「匹配片名 → 拉取弹幕 → 转 ass → 送入 mpv」加载，不阻塞播放。
+
+- 默认弹幕 API：`https://bwm.cc.cd/dm`（`/dm` 为 token，需拼进请求路径）。
+- 接口：`POST /dm/api/v2/match`（body `{"fileName":"片名"}`）→ `GET /dm/api/v2/comment/{episodeId}?format=xml` → 标准 B 站弹幕 XML → 转 ass。
+- 匹配策略：先按「片名 + 集名」匹配，失败退纯片名（弹幕库通常只认纯片名）。
+- 在「设置 → 配置源 → 弹幕 API」可修改接口地址，随时生效。
+- 本地 `.ass` / `.srt` 弹幕可在播放窗口手动加载。
+
+## 网盘站点
+
+这 98 个站点绝大多数是网盘资源（夸克为主）。**不登录网盘只能浏览，点播放会提示 Cookie 未配置**——这是源本身的要求，TVBox 也一样。
+
+登录路径：`管理源 → 打开登录页 → 选网盘 → 扫码 → 提取 Cookie`。
+Cookie 写入爬虫的 SharedPreferences，落在 `~/Library/Caches/xtv/appdata/NewWexFnw_preferences.prefs`。
+
+## 结构
+
+```
+xtv.app/Contents/
+├── MacOS/xtv                      SwiftUI 前端
+└── Resources/
+    ├── sidecar/xtvd.jar           解析引擎（本地 HTTP，127.0.0.1:8765）
+    ├── sidecar/lib/*.jar          TVBox 依赖（okhttp / gson / jsoup…）
+    ├── sidecar/guard/             Guard 加密源的真实实现（预解包）
+    ├── jre/                       精简 JRE（jlink，42MB）
+    ├── bin/mpv                    mpv 0.42 内核
+    └── lib/*.dylib                mpv 的全部依赖库（49 个）
+```
+
+## 关于 Guard 加密源
+
+这类源的爬虫用 `assets/wexshinidie.guard` 加密、由 `wexguard_v8.so`（ELF aarch64）在运行时解密，安卓 so 在 macOS 上加载不了。
+
+处理方式：在 Linux/musl 环境里让 native 真实跑一次，把解密产物导出来；实测解密结果与日期无关（两次不同时间解密，产物 md5 一致），因此可以离线解一次、随 app 分发。
+
+产物是 dex，用 enjarify 转 jar（dex2jar 会破坏匿名类，导致 okhttp TrustManager 崩溃），运行时用 `-Xverify:none` 加载。
+
+## 构建
+
+```bash
+./scripts/make_app.sh        # 产出 build/xtv.app 与 build/xtv.zip
+```
+
+依赖：CommandLineTools（`SDKROOT` 指向 MacOSX26.sdk）、`openjdk@17`（仅构建期用于 jlink）、`mpv` + `dylibbundler`（仅构建期用于收集内核）。
+
+## 内置播放代理（127.0.0.1:9978）
+
+很多爬虫会把播放地址包成 `http://127.0.0.1:9978/proxy?do=xxx&url=<真实地址>` —— TVBox 在安卓上靠自己的本地服务转发（补 Referer / UA、把 m3u8 的分片和密钥重写回代理）。桌面端原来没有这个服务，这类地址必然播不了。现在引擎启动时会自动在 9978 起一份同样的代理：
+
+- 自动补 `Referer` / `User-Agent`，透传 `Range`（拖进度条可用）
+- `.m3u8` 文本自动重写：分片、`#EXT-X-KEY` 密钥、`#EXT-X-MAP` 全部转成走代理的绝对地址
+- 找不到 url 或弹幕接口（`do=wexautodanmu`）直接返回空列表，不阻塞播放
+
+## 已知限制
+
+- 内置 JRE 与 mpv 均为 **arm64**，Intel Mac 需要重新生成。
+- 需要网页嗅探（`parse=1`）的线路未实现，会明确提示。
+- 网盘播放速度取决于网盘账号权限，非原画会员会受限。
+
+## 直播源
+
+配置里的 `lives` 会直接出现在侧栏；如果原源失效，可以自己加：设置 → 配置源 → 添加直播源（填 m3u / txt 地址），或点「推荐可用源」一键添加 IPTV4（CCTV + 卫视，318 个频道）。
+自定义直播源存在本地，换版本不丢。
+
+## 已知限制
+
+- **配置中心 / Alist / WebDav / DiyVod 类站点**：这几类站要先在「配置中心」填服务器地址或账号，本站点没做配置中心界面（Emby 已做原生客户端，见上文）。
+- **安卓 UI 站（如「配置 | 中心」）**：爬虫内部用 `android.widget.*` 搭界面再取数据，桌面 Java 环境没有这层 UI 框架，跑不起来。98 个站里只有 1 个属于这类。
+- **部分「秒播」站的播放地址会 403**：地址能解析出来，但 CDN（如 `vd.wmvbo.com`）直接返回 403，属于源服务器防盗链，不是播放器问题。
+
+## 免责声明
+
+本项目仅供技术学习与个人研究使用，**不内置、不提供任何影视源**。侧栏站点来自用户自行导入的 TVBox 配置；`sidecar/guard/guard-spiders.jar` 是第三方 TVBox 生态站点爬虫的运行时依赖，版权归原作者所有。请勿用于任何侵权用途。
