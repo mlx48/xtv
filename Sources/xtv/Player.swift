@@ -447,8 +447,6 @@ final class MPVEngine {
 @MainActor
 final class PlayerWindow: NSObject, NSWindowDelegate {
     static let shared = PlayerWindow()
-    /// 未配置弹幕接口的提示每次启动只给一次
-    private static var didHintDanmaku = false
 
     private var window: NSWindow?
     private var player: AVPlayer?
@@ -800,17 +798,12 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
 
     /// 按片名+集数从弹幕 API 拉取弹幕并热加载（不阻塞播放）
     func loadDanmaku(vodName: String, episode: String) {
-        let api = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
+        let configured = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
             .trimmingCharacters(in: .whitespaces)
-        guard !api.isEmpty else {
-            // 以前这里直接 return，用户只看到"没有弹幕"，不知道是没配接口
-            LogStore.shared.warn("弹幕", vodName, DanmakuError.notConfigured.errorDescription ?? "未配置弹幕接口")
-            // 每次启动只提示一次，别每次播放都弹
-            if !Self.didHintDanmaku {
-                Self.didHintDanmaku = true
-                self.onFailure?("弹幕没开：设置 → 配置源 → 弹幕 API 填一条带 token 的地址（或用播放器上的「弹幕」按钮选本地 .ass / .srt）")
-            }
-            return
+        // 没配置就用内置公共源，用户开箱即用；配置了以自己的为准
+        let api = configured.isEmpty ? DanmakuClient.defaultBase : configured
+        if configured.isEmpty {
+            LogStore.shared.info("弹幕", vodName, "未配置接口，使用内置源 \(DanmakuClient.defaultBase)")
         }
         Task { @MainActor in
             do {

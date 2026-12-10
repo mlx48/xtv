@@ -127,7 +127,7 @@ struct SettingsView: View {
     @State private var embyMsg = ""
     @State private var onlyErrors = false
     @State private var danmakuPath = UserDefaults.standard.string(forKey: SettingsKey.danmaku) ?? ""
-    @State private var danmakuAPI = UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? ""
+    @State private var danmakuAPI = UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? DanmakuClient.defaultBase
     @State private var danmakuProbe = ""
 
     var body: some View {
@@ -279,11 +279,11 @@ struct SettingsView: View {
             }
 
             SGroup("弹幕 API") {
-                SRow("弹幕服务地址", subtitle: "填含 token 的地址，如 https://bwm.cc.cd/dm。播放时按片名自动匹配拉弹幕") {
+                SRow("弹幕服务地址", subtitle: "默认内置 https://bwm.cc.cd/dm（danmu_api 公共实例，免 token）。播放时按「剧名 S01E01」自动匹配") {
                     EmptyView()
                 }
                 HStack(spacing: 8) {
-                    TextField("https://bwm.cc.cd/dm", text: $danmakuAPI)
+                    TextField(DanmakuClient.defaultBase, text: $danmakuAPI)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit {
                             UserDefaults.standard.set(danmakuAPI.trimmingCharacters(in: .whitespaces), forKey: SettingsKey.danmakuAPI)
@@ -299,20 +299,25 @@ struct SettingsView: View {
                         danmakuProbe = "测试中…"
                         Task {
                             do {
-                                let id = try await DanmakuClient.match(base: api, fileName: "海贼王")
-                                danmakuProbe = id == nil
-                                    ? "接口可访问；测试片名未匹配到（接口正常时会这样）"
-                                    : "接口正常，匹配到 episodeId=\(id!)"
+                                // 用一部一定有的剧测，走完整「匹配 → 取弹幕」链路
+                                let id = try await DanmakuClient.match(base: api, fileName: "狂飙 S01E01", episode: "S01E01")
+                                if let id {
+                                    let xml = try await DanmakuClient.commentXML(base: api, episodeId: id)
+                                    let n = xml.map { DanmakuAss.convert(xml: $0).components(separatedBy: "Dialogue:").count - 1 } ?? 0
+                                    danmakuProbe = "接口正常：匹配到 episodeId=\(id)，弹幕 \(n) 条"
+                                } else {
+                                    danmakuProbe = "接口可访问，但测试片名没匹配到（源站可能临时不可用）"
+                                }
                             } catch {
                                 danmakuProbe = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                             }
                         }
                     }
                     .controlSize(.small)
-                    Button(danmakuAPI.isEmpty ? "未启用" : "已启用") {
-                        danmakuAPI = ""
+                    Button("恢复默认") {
+                        danmakuAPI = DanmakuClient.defaultBase
                         danmakuProbe = ""
-                        UserDefaults.standard.removeObject(forKey: SettingsKey.danmakuAPI)
+                        UserDefaults.standard.set(DanmakuClient.defaultBase, forKey: SettingsKey.danmakuAPI)
                     }
                     .controlSize(.small)
                 }
