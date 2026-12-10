@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000">
+
+    <androidx.media3.ui.PlayerView
+        android:id="@+id/playerView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000" />
+
+    <com.mlx48.xtv.DanmakuView
+        android:id="@+id/dmView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:background="#99000000"
+        android:padding="8dp">
+
+        <TextView
+            android:id="@+id/pTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:textColor="#E8EBF0"
+            android:textSize="13sp"
+            android:maxLines="1"
+            android:ellipsize="end" />
+
+        <Button
+            android:id="@+id/dmMinus"
+            android:layout_width="40dp"
+            android:layout_height="36dp"
+            android:text="A-"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/dmToggle"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:text="弹幕"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/dmPlus"
+            android:layout_width="40dp"
+            android:layout_height="36dp"
+            android:text="A+"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/close"
+            android:layout_width="40dp"
+            android:layout_height="36dp"
+            android:text="✕"
+            android:textSize="11sp" />
+    </LinearLayout>
+</FrameLayout>

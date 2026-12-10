@@ -42,10 +42,20 @@ func env(k, def string) string {
 }
 
 func main() {
+	// 桌面免安装包：切到 exe 所在目录、数据放同目录 data/、拉起解析引擎
+	if os.Getenv("XTV_SPAWN_ENGINE") == "1" {
+		dir := appDir()
+		_ = os.Chdir(dir)
+		if os.Getenv("XTV_DATA") == "" {
+			dataDir = filepath.Join(dir, "data")
+			statePath = filepath.Join(dataDir, "config.json")
+		}
+	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		log.Printf("数据目录不可写：%v", err)
 	}
 	loadState()
+	spawnEngine()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", apiState)
@@ -64,6 +74,7 @@ func main() {
 	addr := ":" + env("PORT", "8080")
 	log.Printf("xtv web 已启动 http://0.0.0.0%s", addr)
 	go warmConfigs()
+	go openBrowser("http://127.0.0.1:" + env("PORT", "8080"))
 	log.Fatal(http.ListenAndServe(addr, withLog(mux)))
 }
 

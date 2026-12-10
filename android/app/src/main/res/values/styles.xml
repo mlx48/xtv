@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Xtv" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#0F1115</item>
+        <item name="colorAccent">#4C8DFF</item>
+        <item name="android:statusBarColor">#0F1115</item>
+        <item name="android:textColorPrimary">#E8EBF0</item>
+    </style>
+</resources>

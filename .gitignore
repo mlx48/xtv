@@ -20,3 +20,19 @@ screenshots/
 *.sock
 *.log
 sidecar/logs/
+
+# 安卓构建
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/*.iml
+android/.idea/
+
+# iOS 构建
+ios/build/
+ios/xtv.xcodeproj/
+ios/DerivedData/
+
+# Windows 打包中间产物
+packaging/windows/runtime/

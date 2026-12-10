@@ -7,7 +7,7 @@ scan() {
   local label="$1" re="$2"
   local hits
   # 示例值（如 192.168.1.10、xxx.com）不算泄露
-  hits=$(git grep -n -I -E "$re" -- . ':!scripts/privacy_scan.sh' 2>/dev/null | grep -v '如 192\.168' | head -20)
+  hits=$(git grep -n -I -E "$re" -- . ':!scripts/privacy_scan.sh' ':!*.min.js' ':!*.min.css' 2>/dev/null | grep -v '如 192\.168' | head -20)
   if [ -n "$hits" ]; then
     echo "⚠️  $label"
     echo "$hits"

@@ -177,6 +177,46 @@ docker compose up -d --build      # 或者直接 docker run -p 8080:8080 ghcr.io
 - 源列表、弹幕接口地址存在 `/data/config.json`，用 volume 挂出来就不会随容器删除丢失。
 - 播放统一走服务端代理：补 Referer / UA、按 TVBox 规则重写 m3u8 分片地址、过滤广告分片，所以浏览器只能拿到同源地址，不受跨域和防盗链限制。
 
+## 安卓版（Android）
+
+原生 Kotlin + Media3(ExoPlayer)，`android/` 目录。
+
+```bash
+cd android && ./gradlew assembleDebug     # 产物 app/build/outputs/apk/debug/app-debug.apk
+```
+
+- 支持 JSON 采集源（`ac=list` / `ac=detail` 协议）的首页、分类、搜索、详情、选集；
+- 播放走 ExoPlayer（mp4 / m3u8），弹幕层是自己写的 Canvas 逐帧渲染，字号 14–72 可调；
+- 触屏适配：海报网格按屏宽自适应列数（手机竖屏 3 列，横屏/平板更多），选集格子最小 40pt 高；
+- **不支持 `csp_` 开头的 jar 加密源**：手机端跑不了 Java 引擎，遇到会明确提示。你那份 97 站的源大部分是 jar 源，在手机上能用的主要是 JSON 源。
+
+## Windows 版（免安装 zip）
+
+`packaging/windows/` 里是启动脚本与说明，打包用的是和 Docker 版同一套 Go 服务 + Java 引擎：
+
+```
+xtv/
+  xtvweb.exe        Go 网页服务（启动时自动拉起下面的 Java 引擎）
+  engine/xtvd.jar + lib/ + guard/
+  runtime/          自带 JRE 17（不用另外装 Java）
+  启动 xtv.bat
+```
+
+双击 `启动 xtv.bat`，浏览器自动开 `http://127.0.0.1:8080`，然后自己加源即可。
+
+## iOS 版（源码）
+
+`ios/` 是原生 SwiftUI 工程（XcodeGen 生成 .xcodeproj）：站点 / 搜索 / 详情 / 选集 / AVPlayer + Canvas 弹幕层，
+触屏手势双击播放暂停、横竖屏自适应，网格 `.adaptive` 自动列数。
+
+**本机没有 Xcode.app（只有 CommandLineTools），ipa 需要装 Xcode 后才能出**：
+
+```bash
+brew install xcodegen && cd ios && ./build.sh ipa
+```
+
+产物是未签名 ipa，用 Sideloadly / AltStore 自签安装。iOS 同样只支持 JSON 采集源，理由和安卓一样。
+
 ## 版本与发布
 
 **不内置任何源**：点播站点、直播源、弹幕接口一律由用户自己添加，程序里没有预置的公共实例，也没有「一键推荐源」。
