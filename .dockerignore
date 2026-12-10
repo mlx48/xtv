@@ -1,0 +1,7 @@
+.build
+build
+*.zip
+*.app
+.git
+.gitignore
+README.md

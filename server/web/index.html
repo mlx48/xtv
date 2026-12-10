@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xtv · 网页播放器</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<aside id="side">
+  <div class="brand"><b>xtv</b><span>web · 不内置任何源</span></div>
+  <div class="side-scroll" id="siteList"></div>
+  <div class="side-form">
+    <input id="srcInput" placeholder="粘贴 TVBox 配置 json 地址">
+    <button class="primary" id="srcAdd">添加</button>
+  </div>
+</aside>
+
+<main>
+  <header>
+    <button class="ghost" id="menuBtn" style="display:none">☰</button>
+    <div class="search">
+      <input id="q" placeholder="搜索片名（回车）">
+      <button id="qBtn">搜索</button>
+    </div>
+    <div class="spacer"></div>
+    <span class="badge" id="status">未选择站点</span>
+    <button id="dmBaseBtn" class="ghost" title="弹幕接口">弹幕设置</button>
+  </header>
+  <div class="chips" id="chips"></div>
+  <div class="grid-wrap" id="wrap">
+    <div class="empty" id="empty">先在左边加一个 TVBox 配置源，再选站点</div>
+    <div class="grid" id="grid"></div>
+  </div>
+</main>
+
+<!-- 详情 -->
+<div class="sheet" id="sheet">
+  <div class="detail" id="detail"></div>
+</div>
+
+<!-- 播放器 -->
+<div class="player" id="player">
+  <video id="video" playsinline></video>
+  <canvas id="dmCanvas"></canvas>
+  <div class="ptitle"><span id="pTitle"></span></div>
+  <div class="pctl" id="pctl">
+    <div class="prow">
+      <span class="ptime" id="tNow">00:00</span>
+      <input id="seek" type="range" min="0" max="1000" value="0">
+      <span class="ptime" id="tAll">00:00</span>
+      <button class="pbtn" id="bDm" title="弹幕开关">弹</button>
+      <button class="pbtn" id="bDmSet" title="弹幕设置">⚙</button>
+      <button class="pbtn" id="bRate" title="倍速">1.0x</button>
+      <button class="pbtn" id="bFull" title="全屏">⛶</button>
+      <button class="pbtn" id="bClose" title="关闭">✕</button>
+    </div>
+    <div class="prow" style="justify-content:center;gap:18px">
+      <button class="pbtn" id="bBack10">« 10s</button>
+      <button class="pbtn" id="bPlay" style="font-size:20px">▶</button>
+      <button class="pbtn" id="bFwd10">10s »</button>
+    </div>
+  </div>
+  <div class="dmpanel" id="dmpanel">
+    <div class="dmrow"><label>字号</label><input id="dmSize" type="range" min="14" max="72" value="34"><span class="val" id="dmSizeV">34</span></div>
+    <div class="dmrow"><label>透明度</label><input id="dmAlpha" type="range" min="20" max="100" value="100"><span class="val" id="dmAlphaV">100</span></div>
+    <div class="dmrow"><label>速度</label><input id="dmSpeed" type="range" min="50" max="200" value="100"><span class="val" id="dmSpeedV">100</span></div>
+    <div class="dmrow"><label>显示区域</label><input id="dmArea" type="range" min="20" max="100" value="70"><span class="val" id="dmAreaV">70</span></div>
+    <div class="dmrow"><label>描边</label><input id="dmOutline" type="range" min="0" max="4" value="2"><span class="val" id="dmOutlineV">2</span></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/hls.light.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

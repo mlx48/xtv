@@ -1,0 +1,18 @@
+services:
+  xtv:
+    image: ghcr.io/mlx48/xtv-web:latest
+    # 想本地构建就把下面两行注释换成 build: .
+    build: .
+    container_name: xtv-web
+    ports:
+      - "8080:8080"          # 浏览器打开 http://<宿主机IP>:8080
+    volumes:
+      - xtv-data:/data        # 源列表与设置，删容器不丢
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "8080"
+      JAVA_OPTS: "-Xms128m -Xmx768m -Xverify:none"
+    restart: unless-stopped
+
+volumes:
+  xtv-data:
