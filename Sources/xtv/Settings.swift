@@ -288,6 +288,10 @@ struct SettingsView: View {
                         .onSubmit {
                             UserDefaults.standard.set(danmakuAPI.trimmingCharacters(in: .whitespaces), forKey: SettingsKey.danmakuAPI)
                         }
+                        // 输入即保存：以前必须点按钮，点了输入框没按按钮就等于没配
+                        .onChange(of: danmakuAPI) { _, v in
+                            UserDefaults.standard.set(v.trimmingCharacters(in: .whitespaces), forKey: SettingsKey.danmakuAPI)
+                        }
                     Button("保存并测试") {
                         let api = danmakuAPI.trimmingCharacters(in: .whitespaces)
                         guard !api.isEmpty else { danmakuProbe = "先在左边填地址"; return }
