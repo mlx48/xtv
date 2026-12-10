@@ -114,6 +114,7 @@ struct SettingsView: View {
     @State private var prefs: [String: String] = [:]
     @State private var cacheBytes: Int64 = 0
     @State private var showLogin = false
+    @State private var showConfigCenter = false
     @State private var engineOK = false
     @State private var working = false
     @ObservedObject private var emby = EmbyStore.shared
@@ -175,6 +176,7 @@ struct SettingsView: View {
         }
         .frame(width: 800, height: 620)
         .sheet(isPresented: $showLogin) { CloudLoginView() }
+        .sheet(isPresented: $showConfigCenter) { ConfigCenterView() }
         .task { await refresh() }
     }
 
@@ -497,7 +499,20 @@ struct SettingsView: View {
                 Spacer()
             }
 
-            Text("这批源里绝大多数片子走网盘直链，Cookie 是源自己要求的，和 TVBox 一致。")
+            SGroup("站点参数") {
+                SRow("配置中心", subtitle: "往爬虫的 prefs 里写键值（服务器地址、账号、授权码）") {
+                    Button("打开") { showConfigCenter = true }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button("打开配置中心") { showConfigCenter = true }
+                    .buttonStyle(.bordered)
+                Spacer()
+            }
+
+            Text("这批源里绝大多数片子走网盘直链，Cookie 是源自己要求的，和 TVBox 一致；站点私有参数在配置中心里填。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

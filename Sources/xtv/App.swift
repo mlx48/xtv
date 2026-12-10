@@ -533,8 +533,17 @@ struct DetailView: View {
                         Text([vod.year, vod.area, vod.typeName].filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.callout).foregroundStyle(.secondary)
                     }
+                    if !vod.remarks.isEmpty {
+                        Text(vod.remarks)
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.secondary.opacity(0.4), lineWidth: 1))
+                    }
+                    if !vod.director.isEmpty {
+                        Text("导演：\(vod.director)").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
                     if !vod.actor.isEmpty {
-                        Text("演员：\(vod.actor)").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        Text("演员：\(vod.actor)").font(.caption).foregroundStyle(.secondary).lineLimit(3)
                     }
                     ScrollView {
                         Text(vod.content.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression))

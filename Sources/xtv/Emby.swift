@@ -57,6 +57,10 @@ struct EmbyItem: Identifiable, Hashable {
     var dateAdded: String = ""
     var genres: [String] = []
     var seriesName: String = ""
+    var officialRating: String = ""     // 分级，如 PG-13 / 16+
+    var studios: [String] = []          // 出品/片商
+    var taglines: [String] = []
+    var people: [EmbyPerson] = []
 
     var remainText: String {
         guard runtime > 0, progress > 0.01 else { return "" }
@@ -70,6 +74,45 @@ struct EmbyItem: Identifiable, Hashable {
         guard runtime > 0 else { return "" }
         let m = Int(runtime / 60)
         return m >= 60 ? "\(m / 60) 小时 \(m % 60) 分" : "\(m) 分钟"
+    }
+}
+
+struct EmbyVersion: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let container: String
+    let size: Double        // 字节
+    let height: Int
+    let bitrate: Int
+
+    var resText: String { height > 0 ? "\(height)p" : "" }
+    var sizeText: String {
+        guard size > 0 else { return "" }
+        let gb = size / 1_073_741_824
+        return gb >= 1 ? String(format: "%.1f GB", gb) : String(format: "%.0f MB", size / 1_048_576)
+    }
+    /// 「1080p · MKV · 12.3 GB」，缺什么省什么
+    var label: String {
+        var parts: [String] = []
+        if !resText.isEmpty { parts.append(resText) }
+        if !container.isEmpty { parts.append(container.uppercased()) }
+        if !sizeText.isEmpty { parts.append(sizeText) } else if bitrate > 0 { parts.append("\(bitrate / 1000) Mbps") }
+        return parts.isEmpty ? name : parts.joined(separator: " · ")
+    }
+}
+
+struct EmbyPerson: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let role: String    // 角色名；非演员时是职务（导演/编剧）
+    let kind: String    // Actor / Director / Writer …
+    var pic: String = ""
+
+    var roleText: String {
+        if kind == "Actor" { return role.isEmpty ? "演员" : "饰 \(role)" }
+        if kind == "Director" { return "导演" }
+        if kind == "Writer" { return "编剧" }
+        return role.isEmpty ? kind : role
     }
 }
 
@@ -177,7 +220,7 @@ enum EmbyClient {
         "MediaBrowser Client=\"xtv\", Device=\"Mac\", DeviceId=\"xtv-mac\", Version=\"1.0\""
     }
 
-    static let fields = "Overview,ProductionYear,CommunityRating,UserData,RunTimeTicks,DateCreated,Genres,OfficialRating,ChildCount,RecursiveItemCount,ImageTags,ParentIndexNumber,IndexNumber,SeriesId,PrimaryImageAspectRatio"
+    static let fields = "Overview,ProductionYear,CommunityRating,UserData,RunTimeTicks,DateCreated,Genres,OfficialRating,ChildCount,RecursiveItemCount,ImageTags,ParentIndexNumber,IndexNumber,SeriesId,PrimaryImageAspectRatio,People,Studios,Taglines,PremiereDate,Path"
 
     static func esc(_ s: String) -> String {
         s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? s
@@ -300,15 +343,40 @@ enum EmbyClient {
         return (genres, years, ratings)
     }
 
-    static func playURL(_ ses: EmbySession, itemId: String) async throws -> String {
+    /// 多版本：PlaybackInfo 里的 MediaSources
+    static func versions(_ ses: EmbySession, itemId: String) async -> [EmbyVersion] {
+        let body = try? JSONSerialization.data(withJSONObject: ["DeviceProfile": ["MaxStreamingBitrate": 40000000]])
+        guard let j = try? await req("\(ses.base)/emby/Items/\(itemId)/PlaybackInfo?UserId=\(ses.userId)", session: ses, method: "POST", body: body),
+              let srcs = j["MediaSources"] as? [[String: Any]] else { return [] }
+        return srcs.enumerated().map { i, d in
+            EmbyVersion(id: d["Id"] as? String ?? "",
+                        name: d["Name"] as? String ?? "版本 \(i + 1)",
+                        container: d["Container"] as? String ?? "",
+                        size: (d["Size"] as? NSNumber)?.doubleValue ?? 0,
+                        height: (d["Height"] as? NSNumber)?.intValue ?? 0,
+                        bitrate: (d["Bitrate"] as? NSNumber)?.intValue ?? 0)
+        }
+    }
+
+    /// 单片完整信息（People / Studios / Taglines 只有详情接口给得全）
+    static func itemDetail(_ ses: EmbySession, itemId: String) async -> EmbyItem? {
+        let url = "\(ses.base)/emby/Items/\(itemId)?UserId=\(ses.userId)&Fields=\(fields)"
+        guard let j = try? await req(url, session: ses) else { return nil }
+        return map(j, ses)
+    }
+
+    static func playURL(_ ses: EmbySession, itemId: String, mediaSourceId: String? = nil) async throws -> String {
         let body = try? JSONSerialization.data(withJSONObject: ["DeviceProfile": ["MaxStreamingBitrate": 40000000]])
         let j = try await req("\(ses.base)/emby/Items/\(itemId)/PlaybackInfo?UserId=\(ses.userId)", session: ses, method: "POST", body: body)
-        if let sources = j["MediaSources"] as? [[String: Any]], let first = sources.first {
-            if let d = first["DirectStreamUrl"] as? String, !d.isEmpty {
-                return ses.base + (d.hasPrefix("/") ? d : "/" + d)
-            }
-            if let t = first["TranscodingUrl"] as? String, !t.isEmpty {
-                return ses.base + (t.hasPrefix("/") ? t : "/" + t)
+        if let sources = j["MediaSources"] as? [[String: Any]] {
+            let first = mediaSourceId.flatMap { mid in sources.first { ($0["Id"] as? String) == mid } } ?? sources.first ?? [:]
+            if !first.isEmpty {
+                if let d = first["DirectStreamUrl"] as? String, !d.isEmpty {
+                    return ses.base + (d.hasPrefix("/") ? d : "/" + d)
+                }
+                if let t = first["TranscodingUrl"] as? String, !t.isEmpty {
+                    return ses.base + (t.hasPrefix("/") ? t : "/" + t)
+                }
             }
         }
         return "\(ses.base)/emby/Videos/\(itemId)/stream?static=true&api_key=\(ses.token)"
@@ -393,7 +461,17 @@ enum EmbyClient {
             season: season,
             dateAdded: d["DateCreated"] as? String ?? "",
             genres: d["Genres"] as? [String] ?? [],
-            seriesName: d["SeriesName"] as? String ?? "")
+            seriesName: d["SeriesName"] as? String ?? "",
+            officialRating: d["OfficialRating"] as? String ?? "",
+            studios: (d["Studios"] as? [[String: Any]] ?? []).compactMap { $0["Name"] as? String },
+            taglines: d["Taglines"] as? [String] ?? [],
+            people: (d["People"] as? [[String: Any]] ?? []).compactMap { p in
+                guard let pid = p["Id"] as? String, let pn = p["Name"] as? String else { return nil }
+                return EmbyPerson(id: pid, name: pn,
+                                  role: p["Role"] as? String ?? "",
+                                  kind: p["Type"] as? String ?? "",
+                                  pic: "\(ses.base)/emby/Items/\(pid)/Images/Primary?maxHeight=200&quality=90&api_key=\(ses.token)")
+            })
     }
 }
 
@@ -576,7 +654,7 @@ final class EmbyVM: ObservableObject {
         else if lib != nil { lib = nil; items = [] }
     }
 
-    func play(_ it: EmbyItem, header: String) {
+    func play(_ it: EmbyItem, header: String, mediaSourceId: String? = nil) {
         let s = sesSession
         let seriesName = series?.name
         Task {
@@ -593,17 +671,17 @@ final class EmbyVM: ObservableObject {
                 list = [it]
             }
             let cur = list.firstIndex(where: { $0.id == it.id }) ?? 0
-            await playAt(list: list, index: cur, header: header, seriesName: seriesName)
+            await playAt(list: list, index: cur, header: header, seriesName: seriesName, mediaSourceId: mediaSourceId)
         }
     }
 
     /// 播某一集，并把整季写进播放会话——播放器里的「选集」面板据此换片
-    private func playAt(list: [EmbyItem], index: Int, header: String, seriesName: String?) async {
+    private func playAt(list: [EmbyItem], index: Int, header: String, seriesName: String?, mediaSourceId: String? = nil) async {
         guard index >= 0, index < list.count else { return }
         let s = sesSession
         let it = list[index]
         do {
-            let url = try await EmbyClient.playURL(s, itemId: it.id)
+            let url = try await EmbyClient.playURL(s, itemId: it.id, mediaSourceId: mediaSourceId)
             let start = it.progress * it.runtime
             let resumeAt = start > 20 ? max(0, start - 3) : 0
             PlayerWindow.shared.play(url: url, title: "\(header) · \(it.name)", headers: [:], engine: .mpv, startAt: resumeAt)
@@ -767,14 +845,13 @@ struct EmbyView: View {
         if !vm.resume.isEmpty {
             row(title: "继续观看", items: vm.resume) { it in
                 if it.type == "Series" { Task { await vm.openSeries(it) } }
-                else { vm.play(it, header: server.name) }
+                else { detail = it }
             }
         }
         if !vm.latest.isEmpty {
             row(title: "最近添加", items: vm.latest) { it in
                 if it.type == "Series" { Task { await vm.openSeries(it) } }
-                else if it.type == "Movie" { detail = it }
-                else { vm.play(it, header: server.name) }
+                else { detail = it }
             }
         }
         VStack(alignment: .leading, spacing: 10) {
@@ -852,7 +929,7 @@ struct EmbyView: View {
                     EmbyPoster(item: it, width: 128)
                         .onTapGesture {
                             if it.type == "Series" { Task { await vm.openSeries(it) } }
-                            else { vm.play(it, header: server.name) }
+                            else { detail = it }
                         }
                         .contextMenu {
                             Button(it.played ? "标记为未看" : "标记为已看") { vm.togglePlayed(it) }
@@ -954,7 +1031,7 @@ struct EmbyView: View {
                         EmbyPoster(item: it, width: 128)
                             .onTapGesture {
                                 if it.type == "Series" { Task { await vm.openSeries(it) } }
-                                else { vm.play(it, header: server.name) }
+                                else { detail = it }
                             }
                     }
                 }
@@ -1109,39 +1186,80 @@ struct EmbyDetailSheet: View {
     let server: EmbyServer
     let item: EmbyItem
     @Environment(\.dismiss) private var dismiss
+    @State private var versions: [EmbyVersion] = []
+    @State private var verIndex = 0
+
+    private var selectedSource: String? {
+        versions.count > 1 ? versions[min(verIndex, versions.count - 1)].id : nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 16) {
+            HStack(alignment: .top, spacing: 18) {
                 AsyncImage(url: URL(string: item.pic)) { p in
                     if let img = p.image { img.resizable().aspectRatio(contentMode: .fill) }
                     else { Color.gray.opacity(0.15) }
                 }
-                .frame(width: 150, height: 218).clipShape(RoundedRectangle(cornerRadius: 8))
+                .frame(width: 158, height: 230).clipShape(RoundedRectangle(cornerRadius: 8))
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(item.name).font(.title2.bold())
-                    HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(item.name).font(.title2.bold()).lineLimit(1)
+                        Spacer()
+                        Button { dismiss() } label: {
+                            Image(systemName: "xmark.circle.fill").font(.title3)
+                        }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .help("关闭")
+                    }
+
+                    if let tag = item.taglines.first, !tag.isEmpty {
+                        Text(tag).font(.callout).italic().foregroundStyle(.secondary).lineLimit(2)
+                    }
+
+                    // 元信息行：缺哪段省哪段，不写「未知」
+                    HStack(spacing: 10) {
                         if !item.year.isEmpty { Text(item.year) }
-                        if item.rating > 0 { Label(String(format: "%.1f", item.rating), systemImage: "star.fill") }
+                        if item.rating > 0 {
+                            Label(String(format: "%.1f", item.rating), systemImage: "star.fill")
+                                .labelStyle(.titleAndIcon)
+                        }
                         if !item.runtimeText.isEmpty { Text(item.runtimeText) }
+                        if !item.officialRating.isEmpty {
+                            Text(item.officialRating)
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.secondary.opacity(0.5), lineWidth: 1))
+                        }
                         if !item.remark.isEmpty { Text(item.remark) }
                     }
                     .font(.caption).foregroundStyle(.secondary)
-                    if !item.genres.isEmpty {
-                        Text(item.genres.prefix(4).joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+
+                    if !item.genres.isEmpty || !item.studios.isEmpty {
+                        HStack(spacing: 8) {
+                            if !item.genres.isEmpty {
+                                Text(item.genres.prefix(4).joined(separator: " · "))
+                            }
+                            if !item.studios.isEmpty {
+                                Text("出品：\(item.studios.prefix(2).joined(separator: "、"))")
+                            }
+                        }
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
+
                     ScrollView {
                         Text(item.overview.isEmpty ? "暂无简介" : item.overview)
                             .font(.callout).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxHeight: 110)
-                    Spacer()
-                    HStack(spacing: 8) {
+                    .frame(maxHeight: 116)
+
+                    Spacer(minLength: 0)
+
+                    HStack(spacing: 10) {
                         Button {
+                            let mid = selectedSource
                             dismiss()
-                            vm.play(item, header: server.name)
+                            vm.play(item, header: server.name, mediaSourceId: mid)
                         } label: {
                             Label(item.progress > 0 ? "从 \(Int(item.progress * 100))% 继续" : "播放", systemImage: "play.fill")
                         }
@@ -1151,12 +1269,63 @@ struct EmbyDetailSheet: View {
                             vm.togglePlayed(item); dismiss()
                         }
                         .buttonStyle(.bordered)
+
+                        // 版本切换：只有 1 个版本时整个入口不渲染
+                        if versions.count > 1 {
+                            Menu {
+                                ForEach(Array(versions.enumerated()), id: \.offset) { i, v in
+                                    Button {
+                                        verIndex = i
+                                    } label: {
+                                        if i == verIndex { Label(v.label, systemImage: "checkmark") }
+                                        else { Text(v.label) }
+                                    }
+                                }
+                            } label: {
+                                Label("版本：\(versions[min(verIndex, versions.count - 1)].label)", systemImage: "square.stack.3d.up")
+                            }
+                            .menuStyle(.borderlessButton).fixedSize()
+                        }
+                        Spacer()
                     }
                 }
             }
             .padding(18)
-            Spacer(minLength: 0)
+
+            if !item.people.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("演员 · \(item.people.count) 位").font(.caption.bold()).foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 14) {
+                            ForEach(item.people) { p in personCard(p) }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+            }
         }
-        .frame(width: 560, height: 320)
+        .frame(width: 760, height: item.people.isEmpty ? 372 : 560)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .task {
+            guard versions.isEmpty, let ses = vm.ses else { return }
+            versions = await EmbyClient.versions(ses, itemId: item.id)
+        }
+    }
+
+    private func personCard(_ p: EmbyPerson) -> some View {
+        VStack(spacing: 5) {
+            AsyncImage(url: URL(string: p.pic)) { img in
+                if let i = img.image { i.resizable().aspectRatio(contentMode: .fill) }
+                else { Image(systemName: "person.fill").font(.title2).foregroundStyle(.tertiary) }
+            }
+            .frame(width: 68, height: 68)
+            .background(Color.secondary.opacity(0.12))
+            .clipShape(Circle())
+
+            Text(p.name).font(.caption).lineLimit(1).frame(width: 76)
+            Text(p.roleText).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).frame(width: 76)
+        }
     }
 }

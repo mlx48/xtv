@@ -24,8 +24,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
-                <!-- Android TV 桌面入口 -->
-                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                <category android:name="${launchCategory}" />
             </intent-filter>
         </activity>
 

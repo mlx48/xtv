@@ -193,7 +193,7 @@ final class AppStore: ObservableObject {
             return "这个「\(site?.name ?? "该站")」是 DIY/网盘类采集站，需要先在配置中心填服务器信息，桌面端暂不支持。"
         }
         if msg.contains("配置中心") || msg.contains("还没有配置") || msg.contains("远程配置未初始化") || msg.contains("DiyVod") || msg.contains("AppV7") {
-            return "这个站点需要先在「配置中心」填服务器地址或账号才能用。\nTVBox 里也是同样的流程，本版暂没有做配置中心界面。"
+            return "这个站点需要额外的站点参数（配置中心）才能用。\n引擎原文：\(msg)\n\n网盘 Cookie 和站点参数是两回事：Cookie 在「设置 → 网盘」配，站点参数在「设置 → 配置中心」配。"
         }
         if msg.contains("Cookie") || msg.contains("cookie") || msg.contains("登录") {
             return msg + "\n\n（到「设置 → 网盘」里登录对应网盘，再回到这里点播放）"

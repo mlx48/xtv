@@ -11,8 +11,21 @@ android {
         applicationId = "com.mlx48.xtv"
         minSdk = 23
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.0.1"
+        versionCode = 5
+        versionName = "0.0.5"
+    }
+
+    flavorDimensions += "target"
+    productFlavors {
+        create("phone") {
+            dimension = "target"
+            manifestPlaceholders["launchCategory"] = "android.intent.category.LAUNCHER"
+        }
+        create("tv") {
+            dimension = "target"
+            // 电视桌面入口；手机包不带这个类目，避免被电视桌面临时当成 TV 应用
+            manifestPlaceholders["launchCategory"] = "android.intent.category.LEANBACK_LAUNCHER"
+        }
     }
 
     buildTypes {
