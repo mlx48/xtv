@@ -1195,12 +1195,12 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
     /// 按片名+集数从弹幕 API 拉取弹幕并热加载（不阻塞播放）
     func loadDanmaku(vodName: String, episode: String) {
         lastDanmakuQuery = (vodName, episode)
-        let configured = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
+        let api = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
             .trimmingCharacters(in: .whitespaces)
-        // 没配置就用内置公共源，用户开箱即用；配置了以自己的为准
-        let api = configured.isEmpty ? DanmakuClient.defaultBase : configured
-        if configured.isEmpty {
-            LogStore.shared.info("弹幕", vodName, "未配置接口，使用内置源 \(DanmakuClient.defaultBase)")
+        // 不内置任何源：没配就明确跳过，别偷偷用公共实例
+        guard !api.isEmpty else {
+            LogStore.shared.info("弹幕", vodName, "未配置弹幕接口，跳过（设置 → 弹幕 API 里添加）")
+            return
         }
         Task { @MainActor in
             do {
@@ -1248,9 +1248,12 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
     /// 手动指定弹幕（搜索面板选中某一集后调用）：替换当前弹幕轨
     @MainActor
     func applyManualDanmaku(episodeId: Int, episodeTitle: String) {
-        let configured = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
+        let api = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
             .trimmingCharacters(in: .whitespaces)
-        let api = configured.isEmpty ? DanmakuClient.defaultBase : configured
+        guard !api.isEmpty else {
+            LogStore.shared.warn("弹幕", episodeTitle, "未配置弹幕接口，先在设置 → 弹幕 API 里添加")
+            return
+        }
         guard MPVEngine.shared.pid > 0 else {
             LogStore.shared.warn("弹幕", episodeTitle, "没有 mpv 内核，先起播再加载弹幕")
             return

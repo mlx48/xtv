@@ -14,7 +14,7 @@ struct DanmakuSearchView: View {
     private var api: String {
         let c = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
             .trimmingCharacters(in: .whitespaces)
-        return c.isEmpty ? DanmakuClient.defaultBase : c
+        return c
     }
 
     var body: some View {
@@ -32,10 +32,13 @@ struct DanmakuSearchView: View {
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { search() }
                 Button(busy ? "搜索中…" : "搜索") { search() }
-                    .disabled(busy || keyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(busy || api.isEmpty || keyword.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            if !message.isEmpty {
+            if api.isEmpty {
+                Text("还没配弹幕接口：设置 → 弹幕 API 里填自己的地址")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            } else if !message.isEmpty {
                 Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
             }
 

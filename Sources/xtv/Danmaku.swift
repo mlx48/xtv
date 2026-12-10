@@ -62,8 +62,8 @@ enum DanmakuError: LocalizedError {
 }
 
 enum DanmakuClient {
-    /// 内置默认源（LogVar/danmu_api 公共实例的 /dm 路径），不填任何配置也能出弹幕
-    static let defaultBase = "https://bwm.cc.cd/dm"
+    /// 不内置任何源：弹幕接口必须自己添加，空表示未配置
+    static let defaultBase = ""
     /// 用片名匹配弹幕，返回集数一致的 episodeId；没匹配返回 nil
     /// 同一个片名常常匹配到多集（甚至同名不同版本的剧），只挑集数对得上的那条，
     /// 对不上宁可不出弹幕，也不要把第 5 集的弹幕盖到第 1 集上。

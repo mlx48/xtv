@@ -128,7 +128,7 @@ struct SettingsView: View {
     @State private var embyMsg = ""
     @State private var onlyErrors = false
     @State private var danmakuPath = UserDefaults.standard.string(forKey: SettingsKey.danmaku) ?? ""
-    @State private var danmakuAPI = UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? DanmakuClient.defaultBase
+    @State private var danmakuAPI = UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? ""
     @State private var danmakuProbe = ""
 
     var body: some View {
@@ -269,22 +269,14 @@ struct SettingsView: View {
                         .disabled(newLiveURL.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 .padding(12)
-                SDivider()
-                SRow("推荐可用源", subtitle: "CCTV 与卫视为主，319 个频道") {
-                    Button("添加") {
-                        newLiveURL = "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u"
-                        newLiveName = "IPTV4"
-                        addLive()
-                    }
-                }
             }
 
             SGroup("弹幕 API") {
-                SRow("弹幕服务地址", subtitle: "默认内置 https://bwm.cc.cd/dm（danmu_api 公共实例，免 token）。播放时按「剧名 S01E01」自动匹配") {
+                SRow("弹幕服务地址", subtitle: "不内置任何源，需自己填 danmu_api 之类服务的地址（含 token）。播放时按「剧名 S01E01」自动匹配；留空则不出弹幕") {
                     EmptyView()
                 }
                 HStack(spacing: 8) {
-                    TextField(DanmakuClient.defaultBase, text: $danmakuAPI)
+                    TextField("https://你的弹幕服务地址/dm", text: $danmakuAPI)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit {
                             UserDefaults.standard.set(danmakuAPI.trimmingCharacters(in: .whitespaces), forKey: SettingsKey.danmakuAPI)
@@ -315,10 +307,10 @@ struct SettingsView: View {
                         }
                     }
                     .controlSize(.small)
-                    Button("恢复默认") {
-                        danmakuAPI = DanmakuClient.defaultBase
+                    Button("清空") {
+                        danmakuAPI = ""
                         danmakuProbe = ""
-                        UserDefaults.standard.set(DanmakuClient.defaultBase, forKey: SettingsKey.danmakuAPI)
+                        UserDefaults.standard.set("", forKey: SettingsKey.danmakuAPI)
                     }
                     .controlSize(.small)
                 }
@@ -726,7 +718,10 @@ struct SettingsView: View {
             }
 
             SGroup("版本") {
-                SRow("应用") { Text("1.0").foregroundStyle(.secondary) }
+                SRow("应用") {
+                    Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0")
+                        .foregroundStyle(.secondary)
+                }
                 SDivider()
                 SRow("构建") { Text(buildDate).foregroundStyle(.secondary) }
                 SDivider()
