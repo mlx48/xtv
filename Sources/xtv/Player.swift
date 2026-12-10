@@ -535,6 +535,12 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         userClosed = false
 
         let chosen = engine ?? (preferredEngine == .auto ? .auto : preferredEngine)
+        // 弹幕只能叠在 mpv 上：auto 时默认走 mpv，否则用户会看到"有弹幕源但没弹幕"
+        let preferMPVForDanmaku = UserDefaults.standard.object(forKey: SettingsKey.danmakuPreferMPV) as? Bool ?? true
+        if chosen == .auto, preferMPVForDanmaku, MPVEngine.available {
+            playWithMPV()
+            return
+        }
         if chosen == .aether {
             playWithAether(u)
         } else if chosen == .mpv || (chosen == .auto && Self.isMPVOnly(url)) {

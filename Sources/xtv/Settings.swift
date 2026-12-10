@@ -12,6 +12,7 @@ enum SettingsKey {
     static let showRemarks = "xtv.showRemarks"          // 卡片角标
     static let danmaku = "xtv.danmaku"                  // 自定义弹幕文件路径
     static let danmakuAPI = "xtv.danmakuAPI"            // 弹幕 API 地址（含 token）
+    static let danmakuPreferMPV = "xtv.danmakuPreferMPV" // auto 内核时优先用 mpv（弹幕只能叠在 mpv 上）
 }
 
 // MARK: - 通用外观组件
@@ -366,6 +367,13 @@ struct SettingsView: View {
                     Toggle("", isOn: Binding(
                         get: { UserDefaults.standard.object(forKey: SettingsKey.autoFallback) as? Bool ?? true },
                         set: { UserDefaults.standard.set($0, forKey: SettingsKey.autoFallback) }
+                    )).labelsHidden()
+                }
+                SDivider()
+                SRow("弹幕优先用 mpv", subtitle: "弹幕只能叠在 mpv 上；关掉后 auto 会回到系统内核，弹幕不显示") {
+                    Toggle("", isOn: Binding(
+                        get: { UserDefaults.standard.object(forKey: SettingsKey.danmakuPreferMPV) as? Bool ?? true },
+                        set: { UserDefaults.standard.set($0, forKey: SettingsKey.danmakuPreferMPV) }
                     )).labelsHidden()
                 }
                 SDivider()
