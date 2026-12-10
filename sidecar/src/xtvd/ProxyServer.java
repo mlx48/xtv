@@ -66,7 +66,7 @@ public final class ProxyServer {
                 return;
             }
             if (target == null || target.isEmpty()) {
-                sendText(ex, 400, "missing url");
+                sendError(ex, 400, "missing url");
                 return;
             }
 
@@ -85,6 +85,22 @@ public final class ProxyServer {
             int code = c.getResponseCode();
             String ct = c.getContentType();
             String enc = c.getContentEncoding();
+
+            // 上游 4xx/5xx / 无实体状态：原样透传状态码与内容类型。
+            // 之前的实现直接 getInputStream() 会抛 FileNotFoundException，被最外层 catch 兜成
+            // “502 + application/vnd.apple.mpegurl”，播放器拿到的是假流而不是错误。
+            if (code >= 400 || code == 204 || code == 304) {
+                byte[] errBody = readErrorBody(c, 64 * 1024);
+                Headers h = ex.getResponseHeaders();
+                h.set("Access-Control-Allow-Origin", "*");
+                h.set("Content-Type", ct != null ? ct : "text/plain; charset=utf-8");
+                ex.sendResponseHeaders(code, errBody.length == 0 ? -1 : errBody.length);
+                if (errBody.length > 0) {
+                    try (OutputStream os = ex.getResponseBody()) { os.write(errBody); }
+                }
+                ex.close();
+                return;
+            }
 
             InputStream raw = c.getInputStream();
             if (enc != null && enc.toLowerCase().contains("gzip")) raw = new GZIPInputStream(raw);
@@ -142,7 +158,24 @@ public final class ProxyServer {
             }
             ex.close();
         } catch (Throwable e) {
-            try { sendText(ex, 502, "proxy error: " + e); } catch (Throwable ignore) {}
+            try { sendError(ex, 502, "proxy error: " + e); } catch (Throwable ignore) {}
+        }
+    }
+
+    /** 读取上游错误体（优先 getErrorStream），带上限避免把大页面全吃进内存 */
+    private static byte[] readErrorBody(HttpURLConnection c, int limit) {
+        InputStream in = null;
+        try { in = c.getErrorStream(); } catch (Throwable ignore) {}
+        if (in == null) { try { in = c.getInputStream(); } catch (Throwable ignore) {} }
+        if (in == null) return new byte[0];
+        try (InputStream s = in) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while (bo.size() < limit && (n = s.read(buf)) > 0) bo.write(buf, 0, n);
+            return bo.toByteArray();
+        } catch (Throwable t) {
+            return new byte[0];
         }
     }
 
@@ -414,6 +447,16 @@ public final class ProxyServer {
     private static void sendText(HttpExchange ex, int code, String body) throws IOException {
         byte[] b = body.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "application/vnd.apple.mpegurl");
+        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        ex.sendResponseHeaders(code, b.length);
+        try (OutputStream os = ex.getResponseBody()) { os.write(b); }
+        ex.close();
+    }
+
+    /** 错误响应：用 text/plain，绝不能带 m3u8 内容类型（否则播放器当成可播流） */
+    private static void sendError(HttpExchange ex, int code, String body) throws IOException {
+        byte[] b = body.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
         ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
         ex.sendResponseHeaders(code, b.length);
         try (OutputStream os = ex.getResponseBody()) { os.write(b); }

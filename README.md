@@ -114,13 +114,29 @@ xtv.app/Contents/
 ./scripts/make_app.sh        # 产出 build/xtv.app 与 build/xtv.zip
 ```
 
-依赖：CommandLineTools（`SDKROOT` 指向 MacOSX26.sdk）、`openjdk@17`（仅构建期用于 jlink）、`mpv` + `dylibbundler`（仅构建期用于收集内核）。
+依赖：CommandLineTools（`SDKROOT` 指向 MacOSX26.sdk）、`openjdk@17`（构建期 jlink 与编译解析引擎）、`mpv`（构建期收集内核）。
+
+- `make_app.sh` 会先按源码重编 `sidecar/xtvd.jar`（找不到 javac 就沿用仓库里现成的 jar），再自动调用 `scripts/prepare_mpv.sh` 把 mpv 与依赖库收进 `build/mpv/` 并重写 `@rpath` / `@loader_path`。
+- 没有 mpv 也不会中断构建：只是少了 MKV/AVI 等格式的内置兜底。
+- 需要换 mpv 来源时：`MPV_SRC=/path/to/mpv ./scripts/prepare_mpv.sh`。
+
+## 运行时路径与环境变量
+
+解析引擎的定位不再依赖任何开发机绝对路径：
+
+| 变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `XTVD_HOME` | 指定含 `xtvd.jar` 的 sidecar 目录 | 优先用 App 内 `Resources/sidecar` |
+| `XTVD_JAVA` | 指定 java 可执行文件 | 优先用 App 内 `Resources/jre/bin/java`，其次 `JAVA_HOME`、homebrew、`/usr/bin/java` |
+| `-Dxtvd.cacheTtlMs` | 爬虫包缓存有效期 | 7 天 |
+| `-Dxtvd.invokeTimeoutSec` | 单次爬虫调用上限 | 30s（播放 20s、搜索 25s） |
 
 ## 内置播放代理（127.0.0.1:9978）
 
 很多爬虫会把播放地址包成 `http://127.0.0.1:9978/proxy?do=xxx&url=<真实地址>` —— TVBox 在安卓上靠自己的本地服务转发（补 Referer / UA、把 m3u8 的分片和密钥重写回代理）。桌面端原来没有这个服务，这类地址必然播不了。现在引擎启动时会自动在 9978 起一份同样的代理：
 
 - 自动补 `Referer` / `User-Agent`，透传 `Range`（拖进度条可用）
+- 上游 4xx/5xx 原样透传状态码与 `Content-Type`；本地错误统一 `502` + `text/plain`。之前错误被包成 `application/vnd.apple.mpegurl`，播放器会把一段报错文本当成空片单反复重试
 - `.m3u8` 文本自动重写：分片、`#EXT-X-KEY` 密钥、`#EXT-X-MAP` 全部转成走代理的绝对地址
 - 找不到 url 或弹幕接口（`do=wexautodanmu`）直接返回空列表，不阻塞播放
 

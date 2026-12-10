@@ -14,7 +14,16 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/xtv "$APP/Contents/MacOS/xtv"
 cp scripts/Info.plist "$APP/Contents/Info.plist"
 
-# 1. 解析引擎（含 Guard 预解包）
+# 1. 解析引擎（含 Guard 预解包）：有 JDK 就重编，没有就用仓库里现成的 xtvd.jar
+JDK_BIN="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}/bin"
+if [ -x "$JDK_BIN/javac" ]; then
+  ( cd sidecar && mkdir -p out \
+      && "$JDK_BIN/javac" -encoding UTF-8 -cp "lib/*" -d out $(find src -name "*.java") \
+      && "$JDK_BIN/jar" cf xtvd.jar -C out . )
+  echo "✅ sidecar/xtvd.jar 已按源码重新编译"
+else
+  echo "⚠️ 未找到 javac（${JDK_BIN}），沿用仓库里的 sidecar/xtvd.jar"
+fi
 mkdir -p "$APP/Contents/Resources/sidecar/lib" "$APP/Contents/Resources/sidecar/guard"
 cp sidecar/xtvd.jar "$APP/Contents/Resources/sidecar/"
 cp sidecar/lib/*.jar "$APP/Contents/Resources/sidecar/lib/"
@@ -30,13 +39,18 @@ fi
 cp -R "$ROOT/build/jre" "$APP/Contents/Resources/jre"
 
 # 3. 内置 mpv 内核（MKV / AVI / RMVB / 全格式兜底）
-if [ ! -x "$ROOT/build/mpv/bin/mpv" ]; then
-  echo "缺少 build/mpv，请先跑 scripts/prepare_mpv.sh"
-  exit 1
+if [ ! -x "$ROOT/build/mpv/bin/mpv" ] && [ -f "$ROOT/scripts/prepare_mpv.sh" ]; then
+  echo "缺少 build/mpv，自动运行 scripts/prepare_mpv.sh …"
+  bash "$ROOT/scripts/prepare_mpv.sh" || echo "⚠️ prepare_mpv.sh 失败"
 fi
-mkdir -p "$APP/Contents/Resources/bin" "$APP/Contents/Resources/lib"
-cp "$ROOT/build/mpv/bin/mpv" "$APP/Contents/Resources/bin/mpv"
-cp "$ROOT"/build/mpv/lib/*.dylib "$APP/Contents/Resources/lib/"
+if [ -x "$ROOT/build/mpv/bin/mpv" ]; then
+  mkdir -p "$APP/Contents/Resources/bin" "$APP/Contents/Resources/lib"
+  cp "$ROOT/build/mpv/bin/mpv" "$APP/Contents/Resources/bin/mpv"
+  cp "$ROOT"/build/mpv/lib/*.dylib "$APP/Contents/Resources/lib/"
+else
+  # 不再直接失败：没有 mpv 只是少了 MKV/AVI 兜底，系统播放器仍可用
+  echo "⚠️ 未找到内置 mpv，App 照常构建，但 MKV/AVI/RMVB 只能用系统播放器兜底"
+fi
 
 # 3b. AetherEngine 内核（双层杜比视界 / Atmos）的动态框架与资源
 mkdir -p "$APP/Contents/Frameworks"

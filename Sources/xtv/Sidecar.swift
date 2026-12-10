@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// 与本地 Java 解析引擎 xtvd 通信（跑 TVBox jar spider）
 final class Sidecar {
@@ -9,37 +12,86 @@ final class Sidecar {
 
     var isRunning: Bool { process?.isRunning ?? false }
 
-    /// 定位 sidecar 目录：bundle 内 > 环境变量 > 项目目录
+    /// 定位 sidecar 目录：环境变量 > bundle 内 > 可执行文件附近 > 用户目录。
+    /// 不再写死开发机的绝对路径，换机器、换用户都能跑。
     func sidecarHome() -> String? {
-        let candidates = [
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/sidecar").path,
-            ProcessInfo.processInfo.environment["XTVD_HOME"],
-            "/Users/malixi/Desktop/tvbox/xtv/sidecar"
-        ].compactMap { $0 }
-        for c in candidates {
-            if FileManager.default.fileExists(atPath: c + "/xtvd.jar") { return c }
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let env = ProcessInfo.processInfo.environment["XTVD_HOME"], !env.isEmpty {
+            candidates.append((env as NSString).expandingTildeInPath)
         }
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/sidecar").path)
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("sidecar").path)
+        }
+        // 开发态：从可执行文件往上找最多 6 层，命中含 sidecar/xtvd.jar 的目录
+        if let exe = Bundle.main.executableURL {
+            var dir = exe.deletingLastPathComponent()
+            for _ in 0..<6 {
+                candidates.append(dir.appendingPathComponent("sidecar").path)
+                dir = dir.deletingLastPathComponent()
+            }
+        }
+        candidates.append(fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/xtv/sidecar").path)
+        for c in candidates where fm.fileExists(atPath: c + "/xtvd.jar") { return c }
         return nil
     }
 
+    /// 定位 java：环境变量 > bundle 内置 JRE > 常见安装位置
     func javaPath() -> String? {
-        let candidates = [
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/jre/bin/java").path,
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let env = ProcessInfo.processInfo.environment["XTVD_JAVA"], !env.isEmpty {
+            candidates.append((env as NSString).expandingTildeInPath)
+        }
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/jre/bin/java").path)
+        if let jh = ProcessInfo.processInfo.environment["JAVA_HOME"], !jh.isEmpty {
+            candidates.append(jh + "/bin/java")
+        }
+        candidates += [
             "/opt/homebrew/opt/openjdk@17/bin/java",
             "/usr/local/opt/openjdk@17/bin/java",
             "/usr/bin/java"
         ]
-        for c in candidates where FileManager.default.isExecutableFile(atPath: c) { return c }
+        let jvmDir = "/Library/Java/JavaVirtualMachines"
+        if let list = try? fm.contentsOfDirectory(atPath: jvmDir) {
+            for d in list.sorted() { candidates.append("\(jvmDir)/\(d)/Contents/Home/bin/java") }
+        }
+        for c in candidates where fm.isExecutableFile(atPath: c) { return c }
         return nil
+    }
+
+    /// 端口是否空闲（用来提前区分「端口被占」和「引擎没起来」）
+    private func portFree() -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        if fd < 0 { return true }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return rc == 0
     }
 
     func start() async throws {
         if await health() { return }
+        guard portFree() else {
+            throw NSError(domain: "xtv", code: 18, userInfo: [NSLocalizedDescriptionKey:
+                "端口 \(port) 已被其它程序占用（另一个 xtv 或残留的 xtvd）。\n可执行：lsof -ti :\(port) | xargs kill -9"])
+        }
         guard let home = sidecarHome() else {
-            throw NSError(domain: "xtv", code: 10, userInfo: [NSLocalizedDescriptionKey: "找不到解析引擎（sidecar/xtvd.jar），请先运行 sidecar/build.sh"])
+            throw NSError(domain: "xtv", code: 10, userInfo: [NSLocalizedDescriptionKey:
+                "找不到解析引擎（sidecar/xtvd.jar）。打包后应位于 App 内 Resources/sidecar；开发态可用环境变量 XTVD_HOME 指定。"])
         }
         guard let java = javaPath() else {
-            throw NSError(domain: "xtv", code: 11, userInfo: [NSLocalizedDescriptionKey: "未找到 Java 运行环境"])
+            throw NSError(domain: "xtv", code: 11, userInfo: [NSLocalizedDescriptionKey:
+                "未找到 Java 17 运行环境。可设置环境变量 XTVD_JAVA 指向 java 可执行文件。"])
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: java)
@@ -54,19 +106,34 @@ final class Sidecar {
         p.standardError = handle
         try p.run()
         process = p
-        // 等待就绪
-        for _ in 0..<40 {
-            try? await Task.sleep(nanoseconds: 300_000_000)
+
+        // 轮询就绪：进程一退出就立刻报错，不用干等
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
             if await health() { return }
+            if let proc = process, !proc.isRunning {
+                throw NSError(domain: "xtv", code: 20, userInfo: [NSLocalizedDescriptionKey:
+                    "解析引擎启动即退出（退出码 \(proc.terminationStatus)）：\n\(Self.tailLog(logURL, 600))"])
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        throw NSError(domain: "xtv", code: 12, userInfo: [NSLocalizedDescriptionKey: "解析引擎启动失败，日志：\(logURL.path)"])
+        throw NSError(domain: "xtv", code: 12, userInfo: [NSLocalizedDescriptionKey:
+            "解析引擎启动超时（20s）。日志：\(logURL.path)\n\(Self.tailLog(logURL, 600))"])
     }
 
-    /// 重启引擎：杀掉旧进程再拉起（设置面板用）
+    /// 重启引擎：杀掉旧进程 → 等端口真正释放 → 重新拉起（设置面板用）
     func restart() async throws {
-        process?.terminate()
+        if let p = process, p.isRunning { p.terminate() }
         process = nil
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        // 之前固定 sleep 600ms，端口没释放就重连会失败；改成轮询端口
+        for _ in 0..<40 {
+            if portFree() { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard portFree() else {
+            throw NSError(domain: "xtv", code: 19, userInfo: [NSLocalizedDescriptionKey:
+                "旧引擎没退出，端口 \(port) 仍被占用。可执行：lsof -ti :\(port) | xargs kill -9"])
+        }
         try await start()
     }
 
@@ -76,6 +143,14 @@ final class Sidecar {
             let (_, resp) = try await Net.session(timeout: 2).data(from: u)
             return (resp as? HTTPURLResponse)?.statusCode == 200
         } catch { return false }
+    }
+
+    /// 读日志尾部，报错时直接带上下文
+    private static func tailLog(_ url: URL, _ limit: Int) -> String {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "（日志为空）" }
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "（日志为空）" }
+        return String(t.suffix(limit))
     }
 
     /// 加载 spider jar（dex 自动转 jar）
@@ -115,7 +190,8 @@ final class Sidecar {
         return d
     }
 
-    private func call(path: String, body: [String: Any], timeout: TimeInterval) async throws -> [String: Any] {        guard let u = URL(string: baseURL + path) else {
+    private func call(path: String, body: [String: Any], timeout: TimeInterval) async throws -> [String: Any] {
+        guard let u = URL(string: baseURL + path) else {
             throw NSError(domain: "xtv", code: 15, userInfo: [NSLocalizedDescriptionKey: "内部错误"])
         }
         var req = URLRequest(url: u)

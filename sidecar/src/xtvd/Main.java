@@ -4,17 +4,37 @@ import com.sun.net.httpserver.HttpServer;
 import org.json.JSONObject;
 
 import java.io.OutputStream;
+import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /** xtvd：本地 HTTP 桥，Swift 前端通过 127.0.0.1 调用 */
 public class Main {
     public static void main(String[] args) throws Exception {
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 8765;
         SpiderEngine engine = new SpiderEngine();
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
-        server.setExecutor(Executors.newFixedThreadPool(8));
+        HttpServer server;
+        try {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 64);
+        } catch (BindException be) {
+            // 端口占用以前是静默失败：进程直接死在启动阶段，App 侧只看到“启动失败”。
+            System.err.println("[xtvd] 端口 " + port + " 已被占用（另一个 xtv 实例或残留 xtvd 进程）。");
+            System.err.println("[xtvd] 处理：lsof -ti :" + port + " | xargs kill -9 后重试。");
+            System.exit(2);
+            return;
+        }
+        // 有界线程池 + CallerRuns 背压：避免几十个并发 /call 把内存打满
+        server.setExecutor(new ThreadPoolExecutor(
+                4, 4, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64),
+                r -> {
+                    Thread t = new Thread(r, "xtvd-http");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.CallerRunsPolicy()));
 
         server.createContext("/health", ex -> {
             respond(ex, new JSONObject().put("ok", true).put("engine", "xtvd/1.0").toString());
@@ -75,6 +95,9 @@ public class Main {
 
         server.start();
         System.out.println("xtvd listening on 127.0.0.1:" + port);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try { server.stop(0); } catch (Throwable ignore) {}
+        }));
         // 播放代理：爬虫会把地址包成 127.0.0.1:9978/proxy?do=…&url=…
         ProxyServer.start();
     }

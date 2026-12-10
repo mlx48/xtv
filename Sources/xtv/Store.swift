@@ -321,15 +321,21 @@ final class AppStore: ObservableObject {
 
     /// 线路尝试顺序：当前线路优先，其余按原顺序跟上（网页平台线路排最后）
     private func flagOrder(vod: Vod, startFlag: String) -> [Int] {
-        guard let cur = vod.playFrom.firstIndex(of: startFlag) else { return Array(vod.playURLs.indices) }
-        var order = [cur]
-        for i in vod.playFrom.indices where i != cur {
-            if i < vod.playURLs.count, !vod.playURLs[i].isEmpty { order.append(i) }
+        // playFrom 与 playURLs 理论上等长，但采集站偶尔给出不等长的数据：
+        // 这里统一按较短的截断，避免取下标越界（旧实现在 playFrom 较短时会崩）。
+        let n = min(vod.playFrom.count, vod.playURLs.count)
+        guard n > 0 else { return [] }
+        let flags = Array(vod.playFrom.prefix(n))
+        var order: [Int] = []
+        if let cur = flags.firstIndex(of: startFlag) { order.append(cur) }
+        for i in 0..<n where !order.contains(i) {
+            if !vod.playURLs[i].isEmpty { order.append(i) }
         }
         // 网页地址（爱奇艺/腾讯/优酷等）没有解析器，放最后
         let webKeys = ["iqiyi", "v.qq.com", "youku", "mgtv", "bilibili"]
         let isWeb: (Int) -> Bool = { i in
-            let f = vod.playFrom[i].lowercased()
+            guard i >= 0 && i < flags.count else { return false }
+            let f = flags[i].lowercased()
             return webKeys.contains { f.contains($0) }
         }
         return order.filter { !isWeb($0) } + order.filter { isWeb($0) }
@@ -342,6 +348,10 @@ final class AppStore: ObservableObject {
         let session = playSession
         var lastReason = ""
         let order = flagOrder(vod: vod, startFlag: flag)
+        guard !order.isEmpty else {
+            errorMessage = "这部片没有可用的播放线路（源数据异常），换一个源试试。"
+            return
+        }
         for (n, idx) in order.enumerated() {
             guard idx < vod.playURLs.count, !vod.playURLs[idx].isEmpty else { continue }
             let f = vod.playFrom[idx]
