@@ -372,14 +372,29 @@ final class DanmakuPanel {
     static let shared = DanmakuPanel()
     private lazy var box = PlayerOverlayPanel(
         size: NSSize(width: 320, height: 600),
-        view: AnyView(DanmakuOverlayRoot(onClose: { [weak self] in self?.hide() })))
+        view: AnyView(DanmakuOverlayRoot(onClose: { MainActor.assumeIsolated { DanmakuPanel.shared.hide() } })))
 
-    func show() {
+    @MainActor func show() {
+        // 内嵌播放页里改走窗口内的 SwiftUI 面板，不再开跟随浮窗
+        if let ov = PlayerWindow.shared.embedOverlay {
+            ov.state.panel = .danmaku
+            ov.layout(EmbedPanel.danmaku.size)
+            return
+        }
         PlaybackInfoPanel.shared.hide()
         box.show()
     }
-    func hide() { box.hide() }
-    func toggle() { box.isVisible ? box.hide() : show() }
+    @MainActor func hide() {
+        if let ov = PlayerWindow.shared.embedOverlay { ov.state.close(); return }
+        box.hide()
+    }
+    @MainActor func toggle() {
+        if let ov = PlayerWindow.shared.embedOverlay {
+            ov.state.toggle(.danmaku)
+            return
+        }
+        box.isVisible ? box.hide() : show()
+    }
     func relayout() { box.relayout() }
 }
 
@@ -387,16 +402,29 @@ final class EpisodePanel {
     static let shared = EpisodePanel()
     private lazy var box = PlayerOverlayPanel(
         size: NSSize(width: 320, height: 600),
-        view: AnyView(EpisodeOverlayRoot(onClose: { [weak self] in self?.hide() })))
+        view: AnyView(EpisodeOverlayRoot(onClose: { MainActor.assumeIsolated { EpisodePanel.shared.hide() } })))
 
-    func show() {
-        // 面板是一份常驻视图，换剧之后要让列表重新读会话
+    @MainActor func show() {
         NotificationCenter.default.post(name: .xtvEpisodeChanged, object: nil)
+        if let ov = PlayerWindow.shared.embedOverlay {
+            ov.state.panel = .episodes
+            ov.layout(EmbedPanel.episodes.size)
+            return
+        }
         PlaybackInfoPanel.shared.hide()
         box.show()
     }
-    func hide() { box.hide() }
-    func toggle() { box.isVisible ? box.hide() : show() }
+    @MainActor func hide() {
+        if let ov = PlayerWindow.shared.embedOverlay { ov.state.close(); return }
+        box.hide()
+    }
+    @MainActor func toggle() {
+        if let ov = PlayerWindow.shared.embedOverlay {
+            ov.state.toggle(.episodes)
+            return
+        }
+        box.isVisible ? box.hide() : show()
+    }
     func relayout() { box.relayout() }
 }
 

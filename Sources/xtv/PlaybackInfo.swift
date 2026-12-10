@@ -6,10 +6,19 @@ import AppKit
 struct PlaybackInfoView: View {
     @State private var info = MPVInfo()
     @State private var timer: Timer?
+    /// 内嵌播放页里显示时，标题栏带一个关闭按钮
+    var onClose: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("播放信息").font(.headline)
+            HStack {
+                Text("播放信息").font(.headline)
+                Spacer()
+                if let onClose {
+                    Button { onClose() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+            }
 
             Group {
                 row("视频码率", info.videoBitrate > 0 ? "\(Int(info.videoBitrate / 1000)) kbps" : "—")

@@ -52,6 +52,33 @@ else
   echo "⚠️ 未找到内置 mpv，App 照常构建，但 MKV/AVI/RMVB 只能用系统播放器兜底"
 fi
 
+# 3c. libmpv：进程内渲染内核（画面直接画进自家窗口，弹幕/面板才能真内嵌）
+LIBMPV_SRC=""
+for p in /opt/homebrew/opt/mpv/lib/libmpv.2.dylib /usr/local/opt/mpv/lib/libmpv.2.dylib; do
+  if [ -f "$p" ]; then LIBMPV_SRC="$p"; break; fi
+done
+if [ -n "$LIBMPV_SRC" ]; then
+  mkdir -p "$APP/Contents/Resources/lib"
+  cp "$LIBMPV_SRC" "$APP/Contents/Resources/lib/libmpv.2.dylib"
+  # 包内 dylib 互相引用改成本目录，别人机器上也能跑
+  for f in "$APP/Contents/Resources/lib/"*.dylib; do
+    otool -L "$f" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r dep; do
+      base="$(basename "$dep")"
+      if [ -f "$APP/Contents/Resources/lib/$base" ]; then
+        install_name_tool -change "$dep" "@loader_path/$base" "$f" 2>/dev/null || true
+      fi
+    done
+  done
+  install_name_tool -id "@rpath/libmpv.2.dylib" "$APP/Contents/Resources/lib/libmpv.2.dylib" 2>/dev/null || true
+  OLDLIB="$(otool -L "$APP/Contents/MacOS/xtv" | awk '/libmpv/{print $1; exit}')"
+  if [ -n "$OLDLIB" ]; then
+    install_name_tool -change "$OLDLIB" "@executable_path/../Resources/lib/libmpv.2.dylib" "$APP/Contents/MacOS/xtv" || true
+  fi
+  echo "✅ libmpv 已打入包内（来源 $LIBMPV_SRC）"
+else
+  echo "⚠️ 未找到 libmpv.2.dylib：进程内播放不可用，将退回外部 mpv 进程"
+fi
+
 # 3b. AetherEngine 内核（双层杜比视界 / Atmos）的动态框架与资源
 mkdir -p "$APP/Contents/Frameworks"
 for fw in .build/release/AetherLib*.framework; do

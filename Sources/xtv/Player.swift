@@ -115,7 +115,10 @@ struct MPVInfo {
 final class MPVEngine {
     static let shared = MPVEngine()
     private var process: Process?
-    var pid: Int32 { (process?.isRunning ?? false) ? (process?.processIdentifier ?? 0) : 0 }
+    var pid: Int32 {
+        if MPVEmbedEngine.shared.isActive { return 1 }   // 内嵌模式：没有独立进程，用 1 当"活着"的哨兵
+        return (process?.isRunning ?? false) ? (process?.processIdentifier ?? 0) : 0
+    }
     /// 最近一次 mpv 退出码（-1 表示还没退出）
     private(set) var lastExit: Int32 = -1
     /// IPC 轮询到的播放进度 / 总时长（秒）
@@ -134,7 +137,8 @@ final class MPVEngine {
     var onExit: ((Int32, String) -> Void)?
     /// mpv 自己的日志，出问题时能查到真实原因
     static var logPath: String {
-        (NSTemporaryDirectory() as NSString).appendingPathComponent("xtv-mpv-\(ProcessInfo.processInfo.processIdentifier).log")
+        if MPVEmbedEngine.shared.isActive { return MPVEmbedEngine.logPath }
+        return (NSTemporaryDirectory() as NSString).appendingPathComponent("xtv-mpv-\(ProcessInfo.processInfo.processIdentifier).log")
     }
 
     /// 可执行文件位置：优先 app 内，其次 brew（开发态）
@@ -268,6 +272,7 @@ final class MPVEngine {
 
     /// 向 mpv 的 Unix socket 发一条 get_property，返回数值
     static func ipcQuery(_ prop: String) -> Double? {
+        if MPVEmbedEngine.shared.isActive { return MPVEmbedEngine.shared.getDouble(prop) }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -304,6 +309,7 @@ final class MPVEngine {
 
     /// 发 get_property，返回 data 原始 JSON 对象（字典/数组/标量均可，支持大响应）
     static func ipcGet(_ prop: String) -> Any? {
+        if MPVEmbedEngine.shared.isActive { return MPVEmbedEngine.shared.getJSON(prop) }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -398,6 +404,7 @@ final class MPVEngine {
     /// 弹幕命令会被静默丢掉，界面只剩"没有弹幕"。
     @discardableResult
     static func sendCommand(_ cmd: [String]) -> Bool {
+        if MPVEmbedEngine.shared.isActive { return MPVEmbedEngine.shared.command(cmd) }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
@@ -429,6 +436,15 @@ final class MPVEngine {
     /// 同 sendCommand，但把 mpv 的 reply 读回来（最多等 1.5 秒）。
     /// 只看写入字节数不够：写进去了不等于 mpv 接受了（路径不存在、轨道格式不支持都会报 error）。
     static func sendCommandReply(_ cmd: [String]) -> [String: Any]? {
+        // 内嵌模式：没有 socket，直接在进程内执行。get_property 要带回 data，其余只看成功与否
+        if MPVEmbedEngine.shared.isActive {
+            if cmd.first == "get_property", cmd.count >= 2 {
+                guard let v = MPVEmbedEngine.shared.getJSON(cmd[1]) else { return nil }
+                return ["error": "success", "data": v]
+            }
+            let ok = MPVEmbedEngine.shared.command(cmd)
+            return ["error": ok ? "success" : "failed"]
+        }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -512,6 +528,13 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
     private var danmakuRev = 0
     /// 上一次匹配用的片名与集数，「重新匹配」按钮复用它
     private var lastDanmakuQuery: (name: String, episode: String)?
+
+    // MARK: 内嵌 libmpv（画面直接画在本 app 窗口里）
+    private var embedView: MPVGLView?
+    private var embedHost: NSView?
+    /// 播放窗口内的 SwiftUI 浮层（弹幕设置 / 选集 / 信息）；为 nil 表示当前走旧的外部 mpv + 跟随面板
+    private(set) var embedOverlay: EmbedOverlayController?
+    var isEmbedded: Bool { MPVEmbedEngine.shared.isActive }
 
     var hasDanmakuData: Bool { !danmakuXML.isEmpty }
 
@@ -752,6 +775,10 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         assert(Thread.isMainThread, "playWithMPV 必须主线程")
         activeEngine = .mpv
         player?.pause()
+        if MPVEmbedEngine.supported {
+            playEmbedded()
+            return
+        }
         window?.orderOut(nil)
         MPVEngine.shared.onExit = { [weak self] status, log in
             guard status != 0 else { return }
@@ -785,6 +812,74 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
                 showErrorOverlay("mpv 内核启动失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    // MARK: 内嵌播放（画面、弹幕、面板全在同一个窗口里）
+
+    @MainActor
+    private func playEmbedded() {
+        let w = embedWindow()
+        let view = embedPlayerView()
+        _ = MPVEmbedEngine.shared.activate(view: view)
+        MPVEmbedEngine.shared.onFileLoaded = { [weak self] in
+            // 换片后 mpv 会重置字幕选择：把延迟和可见性重新压回去（弹幕轨道由 loadDanmaku 负责）
+            let st = DanmakuStyle.load()
+            MPVEmbedEngine.shared.setProperty("sub-delay", String(st.delay))
+            MPVEmbedEngine.shared.setProperty("sub-visibility",
+                                             self?.currentHidden ?? false ? "no" : "yes")
+        }
+        MPVEmbedEngine.shared.onPlaybackEnded = { [weak self] _ in
+            self?.embedOverlay?.hide()
+        }
+        MPVEmbedEngine.shared.play(url: currentURL, title: currentTitle,
+                                   headers: currentHeaders, startAt: currentStartAt,
+                                   subFile: currentDanmaku.isEmpty ? nil : currentDanmaku)
+        w.title = currentTitle
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        // 旧的外部进程面板全部收起来，避免两套 UI 重叠
+        PlaybackInfoPanel.shared.hide()
+        PlaybackOverlayBar.shared.hide()
+        DanmakuPanel.shared.hide()
+        EpisodePanel.shared.hide()
+        embedOverlay?.show()
+        w.makeFirstResponder(view)
+    }
+
+    private var currentHidden: Bool { Self.danmakuHidden }
+
+    @MainActor
+    private func embedWindow() -> NSWindow {
+        if let w = window, embedView != nil { return w }
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 660),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
+        w.titlebarAppearsTransparent = true
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        w.center()
+        w.minSize = NSSize(width: 480, height: 300)
+        w.backgroundColor = .black
+
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 1100, height: 660))
+        host.autoresizesSubviews = true
+        let gl = MPVGLView(frame: host.bounds)
+        gl.autoresizingMask = [.width, .height]
+        host.addSubview(gl)
+        w.contentView = host
+        // 浮层只覆盖自己那块矩形，不铺满画面（Monica：铺满会吞掉播放器鼠标事件）
+        embedOverlay = EmbedOverlayController(container: host)
+        embedView = gl
+        embedHost = host
+        window = w
+        return w
+    }
+
+    @MainActor
+    private func embedPlayerView() -> MPVGLView {
+        if let v = embedView { return v }
+        _ = embedWindow()
+        return embedView!
     }
 
     // MARK: 窗口
@@ -1118,6 +1213,7 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         player?.pause()
         AetherKit.shared.stop()
         window?.orderOut(nil)
+        if MPVEmbedEngine.shared.isActive { MPVEmbedEngine.shared.stopPlayback() }
         MPVEngine.shared.stop()
         PlaybackInfoPanel.shared.hide()
         DanmakuPanel.shared.hide()
