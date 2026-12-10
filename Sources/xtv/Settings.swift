@@ -128,6 +128,7 @@ struct SettingsView: View {
     @State private var onlyErrors = false
     @State private var danmakuPath = UserDefaults.standard.string(forKey: SettingsKey.danmaku) ?? ""
     @State private var danmakuAPI = UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? ""
+    @State private var danmakuProbe = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -287,13 +288,36 @@ struct SettingsView: View {
                         .onSubmit {
                             UserDefaults.standard.set(danmakuAPI.trimmingCharacters(in: .whitespaces), forKey: SettingsKey.danmakuAPI)
                         }
+                    Button("保存并测试") {
+                        let api = danmakuAPI.trimmingCharacters(in: .whitespaces)
+                        guard !api.isEmpty else { danmakuProbe = "先在左边填地址"; return }
+                        UserDefaults.standard.set(api, forKey: SettingsKey.danmakuAPI)
+                        danmakuProbe = "测试中…"
+                        Task {
+                            do {
+                                let id = try await DanmakuClient.match(base: api, fileName: "海贼王")
+                                danmakuProbe = id == nil
+                                    ? "接口可访问；测试片名未匹配到（接口正常时会这样）"
+                                    : "接口正常，匹配到 episodeId=\(id!)"
+                            } catch {
+                                danmakuProbe = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                            }
+                        }
+                    }
+                    .controlSize(.small)
                     Button(danmakuAPI.isEmpty ? "未启用" : "已启用") {
                         danmakuAPI = ""
+                        danmakuProbe = ""
                         UserDefaults.standard.removeObject(forKey: SettingsKey.danmakuAPI)
                     }
                     .controlSize(.small)
                 }
                 .padding(.horizontal, 14).padding(.bottom, 4)
+                if !danmakuProbe.isEmpty {
+                    Text(danmakuProbe)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.horizontal, 14).padding(.bottom, 6)
+                }
             }
 
             SGroup("状态") {

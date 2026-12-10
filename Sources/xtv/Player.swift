@@ -357,15 +357,18 @@ final class MPVEngine {
         return dovi
     }
 
-    /// 向 mpv 的 IPC socket 发任意命令（如 sub-add 加载弹幕）
-    static func sendCommand(_ cmd: [String]) {
+    /// 向 mpv 的 IPC socket 发任意命令（如 sub-add 加载弹幕）。
+    /// 返回是否真的把命令写进了 socket —— 之前无返回值，起播瞬间 socket 还没建好时
+    /// 弹幕命令会被静默丢掉，界面只剩"没有弹幕"。
+    @discardableResult
+    static func sendCommand(_ cmd: [String]) -> Bool {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return false }
         defer { close(fd) }
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let path = ipcPath
-        guard path.utf8.count < 100 else { return }
+        guard path.utf8.count < 100 else { return false }
         withUnsafeMutableBytes(of: &addr.sun_path) { dst in
             path.withCString { src in
                 strncpy(dst.bindMemory(to: CChar.self).baseAddress!, src, 99)
@@ -378,12 +381,13 @@ final class MPVEngine {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard rc == 0 else { return }
+        guard rc == 0 else { return false }
         let obj: [String: Any] = ["command": cmd]
         guard let d = try? JSONSerialization.data(withJSONObject: obj),
-              let s = String(data: d, encoding: .utf8) else { return }
+              let s = String(data: d, encoding: .utf8) else { return false }
         let req = s + "\n"
-        req.withCString { _ = write(fd, $0, strlen($0)) }
+        let written = req.withCString { write(fd, $0, strlen($0)) }
+        return written > 0
     }
 
     /// 取 mpv 日志里最有价值的几行错误
@@ -739,8 +743,13 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
             self.currentDanmaku = url.path
             UserDefaults.standard.set(url.path, forKey: SettingsKey.danmaku)
             if self.activeEngine == .mpv, MPVEngine.shared.pid > 0 {
-                MPVEngine.sendCommand(["sub-add", url.path, "select"])
-                self.onFailure?("已加载弹幕：\(url.lastPathComponent)")
+                if MPVEngine.sendCommand(["sub-add", url.path, "select"]) {
+                    self.onFailure?("已加载弹幕：\(url.lastPathComponent)")
+                    LogStore.shared.info("弹幕", self.currentTitle, "手动加载 \(url.lastPathComponent)")
+                } else {
+                    self.onFailure?("弹幕文件已选好，但 mpv 没接收（IPC 连不上），重启播放试试")
+                    LogStore.shared.error("弹幕", self.currentTitle, "sub-add 发送失败：\(url.path)")
+                }
             } else {
                 // 不是 mpv 内核：切到 mpv 带上弹幕重新播
                 self.preferredEngine = .mpv
@@ -752,16 +761,36 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
 
     /// 按片名+集数从弹幕 API 拉取弹幕并热加载（不阻塞播放）
     func loadDanmaku(vodName: String, episode: String) {
-        guard let api = UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI),
-              !api.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        let api = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        guard !api.isEmpty else {
+            // 以前这里直接 return，用户只看到"没有弹幕"，不知道是没配接口
+            LogStore.shared.warn("弹幕", vodName, DanmakuError.notConfigured.errorDescription ?? "未配置弹幕接口")
+            return
+        }
         Task { @MainActor in
-            guard let ass = try? await DanmakuClient.fetchAss(base: api, fileName: vodName, episode: episode) else {
-                LogStore.shared.warn("弹幕", vodName, "未匹配到弹幕")
-                return
-            }
-            if self.activeEngine == .mpv, MPVEngine.shared.pid > 0 {
-                MPVEngine.sendCommand(["sub-add", ass, "select"])
-                LogStore.shared.info("弹幕", vodName, "已加载 \(episode)")
+            do {
+                let ass = try await DanmakuClient.fetchAss(base: api, fileName: vodName, episode: episode)
+                guard FileManager.default.fileExists(atPath: ass) else {
+                    LogStore.shared.warn("弹幕", vodName, "弹幕文件没写成功：\(ass)")
+                    return
+                }
+                guard self.activeEngine == .mpv, MPVEngine.shared.pid > 0 else {
+                    LogStore.shared.info("弹幕", vodName, "弹幕已取到（\(episode)），当前不是 mpv 内核，切到 mpv 才显示")
+                    return
+                }
+                // 起播瞬间 IPC socket 可能还没建好，重试几次再判定失败
+                for attempt in 0..<15 {
+                    if MPVEngine.sendCommand(["sub-add", ass, "select"]) {
+                        LogStore.shared.info("弹幕", vodName, "已加载 \(episode)\(attempt > 0 ? "（重试 \(attempt) 次）" : "")")
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+                LogStore.shared.error("弹幕", vodName, "弹幕文件已生成但 mpv 没接收（IPC 连不上）：\(ass)")
+            } catch {
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                LogStore.shared.warn("弹幕", vodName, msg)
             }
         }
     }
