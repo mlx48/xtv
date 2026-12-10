@@ -121,6 +121,18 @@ final class Sidecar {
             "解析引擎启动超时（20s）。日志：\(logURL.path)\n\(Self.tailLog(logURL, 600))"])
     }
 
+    /// 退出 App 时收掉 java 引擎（否则下次启动端口 8765 被占）
+    func stop() {
+        if let p = process, p.isRunning {
+            let pid = p.processIdentifier
+            p.terminate()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+            }
+        }
+        process = nil
+    }
+
     /// 重启引擎：杀掉旧进程 → 等端口真正释放 → 重新拉起（设置面板用）
     func restart() async throws {
         if let p = process, p.isRunning { p.terminate() }

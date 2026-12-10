@@ -194,15 +194,25 @@ enum DanmakuClient {
     private static let breakerCoolDown: TimeInterval = 10 * 60
 
     static func fetchAss(base: String, fileName: String, episode: String) async throws -> String {
+        let (xml, eid) = try await fetchXML(base: base, fileName: fileName, episode: episode)
+        let ass = DanmakuAss.convert(xml: xml)
+        guard !ass.isEmpty else { throw DanmakuError.empty }
+        let path = (NSTemporaryDirectory() as NSString).appendingPathComponent("xtv-danmaku-\(eid).ass")
+        try ass.write(toFile: path, atomically: true, encoding: .utf8)
+        return path
+    }
+
+    /// 只取原始 XML（缓存 XML 而不是 ass）：面板里改字号/速度/透明度时要用同一份数据重排
+    static func fetchXML(base: String, fileName: String, episode: String) async throws -> (xml: String, episodeId: Int) {
         let base = base.trimmingCharacters(in: .whitespaces)
         guard !base.isEmpty else { throw DanmakuError.notConfigured }
         if let until = breakerUntil[base], Date() < until {
             throw DanmakuError.request("该弹幕源刚失败过，\(Int(until.timeIntervalSinceNow / 60) + 1) 分钟后重试")
         }
         let cacheKey = "\(base)|\(fileName)|\(episode)"
-        if let cp = cacheFile(cacheKey), isFresh(cp, ttl: cacheTTL),
+        if let cp = cacheFile(cacheKey + "|xml"), isFresh(cp, ttl: cacheTTL),
            let txt = try? String(contentsOfFile: cp, encoding: .utf8), !txt.isEmpty {
-            return cp
+            return (txt, Int((cp as NSString).lastPathComponent.prefix(8), radix: 16) ?? 0)
         }
         // 上次确认"匹配不到"的片子，一天内不再重跑候选
         if let np = cacheFile(cacheKey + "|none"), isFresh(np, ttl: 24 * 3600) {
@@ -219,13 +229,10 @@ enum DanmakuClient {
             do {
                 guard let eid = try await match(base: base, fileName: name, episode: episode) else { continue }
                 guard let xml = try await commentXML(base: base, episodeId: eid) else { continue }
-                let ass = DanmakuAss.convert(xml: xml)
                 // 某个候选匹配到了但弹幕为空，不代表后面的候选也没有，继续试
-                guard !ass.isEmpty else { lastEmpty = true; continue }
-                let path = (NSTemporaryDirectory() as NSString).appendingPathComponent("xtv-danmaku-\(eid).ass")
-                try ass.write(toFile: path, atomically: true, encoding: .utf8)
-                if let cp = cacheFile(cacheKey) { try? ass.write(toFile: cp, atomically: true, encoding: .utf8) }
-                return path
+                guard !DanmakuAss.convert(xml: xml).isEmpty else { lastEmpty = true; continue }
+                if let cp = cacheFile(cacheKey + "|xml") { try? xml.write(toFile: cp, atomically: true, encoding: .utf8) }
+                return (xml, eid)
             } catch let e as DanmakuError {
                 // 请求类错误继续试下一个候选（源偶尔抽风），全部失败再抛
                 if case .request = e { lastRequestError = e; hitRequestError = true; continue }
@@ -256,28 +263,121 @@ enum DanmakuClient {
 
 // MARK: - B 站弹幕 XML → ass 转换
 
+// MARK: - 弹幕外观（播放界面里的「弹幕设置」面板直接改这些，改完立即重排）
+
+struct DanmakuStyle: Equatable {
+    var delay: Double = 0          // 秒，正数＝弹幕整体延后
+    var fontSize: Double = 25      // 普通弹幕(源 size 25)的像素字号
+    var outline: Double = 2        // 描边粗细
+    var spacing: Double = 1.0      // 行距倍数
+    var speed: Double = 1.0        // 滚动速度倍数
+    var opacity: Double = 1.0      // 不透明度
+    var area: Double = 1.0         // 显示区域占画面高度
+    var font: String = "PingFang SC"
+    var showScroll = true
+    var showTop = true
+    var showBottom = true
+
+    enum Keys {
+        static let delay = "xtv.dmDelay", fontSize = "xtv.dmFontSize", outline = "xtv.dmOutline"
+        static let spacing = "xtv.dmSpacing", speed = "xtv.dmSpeed", opacity = "xtv.dmOpacity"
+        static let area = "xtv.dmArea", font = "xtv.dmFont"
+        static let showScroll = "xtv.dmShowScroll", showTop = "xtv.dmShowTop", showBottom = "xtv.dmShowBottom"
+    }
+
+    static func load() -> DanmakuStyle {
+        let d = UserDefaults.standard
+        var s = DanmakuStyle()
+        if d.object(forKey: Keys.delay) != nil { s.delay = d.double(forKey: Keys.delay) }
+        if d.object(forKey: Keys.fontSize) != nil { s.fontSize = d.double(forKey: Keys.fontSize) }
+        // 旧版默认 40 是「按 40 归一」的基准，换算法后会被沿用成 40px，这里做一次迁移
+        if s.fontSize > 48 { s.fontSize = 25; d.set(25.0, forKey: Keys.fontSize) }
+        if d.object(forKey: Keys.outline) != nil { s.outline = d.double(forKey: Keys.outline) }
+        if d.object(forKey: Keys.spacing) != nil { s.spacing = d.double(forKey: Keys.spacing) }
+        if d.object(forKey: Keys.speed) != nil { s.speed = d.double(forKey: Keys.speed) }
+        if d.object(forKey: Keys.opacity) != nil { s.opacity = d.double(forKey: Keys.opacity) }
+        if d.object(forKey: Keys.area) != nil { s.area = d.double(forKey: Keys.area) }
+        if let f = d.string(forKey: Keys.font), !f.isEmpty { s.font = f }
+        if d.object(forKey: Keys.showScroll) != nil { s.showScroll = d.bool(forKey: Keys.showScroll) }
+        if d.object(forKey: Keys.showTop) != nil { s.showTop = d.bool(forKey: Keys.showTop) }
+        if d.object(forKey: Keys.showBottom) != nil { s.showBottom = d.bool(forKey: Keys.showBottom) }
+        return s
+    }
+
+    func save() {
+        let d = UserDefaults.standard
+        d.set(delay, forKey: Keys.delay)
+        d.set(fontSize, forKey: Keys.fontSize)
+        d.set(outline, forKey: Keys.outline)
+        d.set(spacing, forKey: Keys.spacing)
+        d.set(speed, forKey: Keys.speed)
+        d.set(opacity, forKey: Keys.opacity)
+        d.set(area, forKey: Keys.area)
+        d.set(font, forKey: Keys.font)
+        d.set(showScroll, forKey: Keys.showScroll)
+        d.set(showTop, forKey: Keys.showTop)
+        d.set(showBottom, forKey: Keys.showBottom)
+    }
+}
+
+struct DanmakuItem {
+    let time: Double
+    let mode: Int
+    let size: Int
+    let color: Int
+    let text: String
+}
+
 enum DanmakuAss {
-    /// 解析 <d p="time,mode,size,color,...">text</d> 并转 ass
-    static func convert(xml: String) -> String {
-        var items: [(time: Double, mode: Int, size: Int, color: Int, text: String)] = []
-        let pattern = #"<d p="([^"]+)">([^<]*)</d>"#
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return "" }
+    private static let itemRegex = try? NSRegularExpression(pattern: #"<d p="([^"]+)">([^<]*)</d>"#)
+
+    /// 解析一次即可缓存；拖滑块时只需重新 render
+    static func parse(xml: String) -> [DanmakuItem] {
+        guard let re = itemRegex else { return [] }
         let ns = xml as NSString
+        var items: [DanmakuItem] = []
+        items.reserveCapacity(4096)
         for m in re.matches(in: xml, range: NSRange(location: 0, length: ns.length)) {
-            guard let pRange = Range(m.range(at: 1), in: xml),
-                  let tRange = Range(m.range(at: 2), in: xml) else { continue }
-            let p = String(xml[pRange]).split(separator: ",")
-            let text = String(xml[tRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if p.count >= 4, let time = Double(p[0]), let mode = Int(p[1]),
-               let size = Int(p[2]), let color = Int(p[3]), !text.isEmpty,
-               (1...6).contains(mode) {   // 7/8 是高级/代码弹幕，位置由脚本决定，转了会乱位
-                items.append((time, mode, size, color, decodeEntities(text)))
-            }
+            guard let pr = Range(m.range(at: 1), in: xml),
+                  let tr = Range(m.range(at: 2), in: xml) else { continue }
+            let p = xml[pr].split(separator: ",")
+            guard p.count >= 4, let time = Double(p[0]), let mode = Int(p[1]),
+                  let size = Int(p[2]), let color = Int(p[3]),
+                  (1...6).contains(mode) else { continue }   // 7/8 高级弹幕位置由脚本决定，跳过
+            let text = decodeEntities(String(xml[tr]).trimmingCharacters(in: .whitespacesAndNewlines))
+            guard !text.isEmpty else { continue }
+            items.append(DanmakuItem(time: time, mode: mode, size: size, color: color, text: text))
         }
-        items.sort { $0.time < $1.time }
+        return items.sorted { $0.time < $1.time }
+    }
+
+    /// 排版。延迟不在这里处理，交给 mpv 的 sub-delay；改延迟不需要调用本函数。
+    static func render(items: [DanmakuItem], style: DanmakuStyle) -> String {
         guard !items.isEmpty else { return "" }
 
-        var header = """
+        let base = min(max(style.fontSize, 14), 48)          // 普通弹幕(源 size 25)的像素字号
+        let spacing = min(max(style.spacing, 1.0), 2.0)      // 只放大不压缩
+        let pitch = base * 1.3 * spacing                     // 行高即轨道间距
+        let fsCap = pitch / 1.25                             // 单条字号上限，保证不跨行
+
+        let usableH = 1080 * min(max(style.area, 0.3), 1.0)
+        let top0 = 8.0
+        let laneCount = max(1, Int((usableH - top0) / pitch))
+        let topN = min(3, laneCount / 4)
+        let bottomN = min(3, laneCount / 4)
+        let scrollN = laneCount - topN - bottomN             // laneCount ≥ 1 时恒 ≥ 1
+        func laneY(_ k: Int) -> Double { top0 + Double(k) * pitch }
+
+        let speed = 260.0 * min(max(style.speed, 0.5), 2.0)  // 像素/秒
+        let fixedHold = 4.5
+        var topFree = [Double](repeating: 0, count: topN)
+        var bottomFree = [Double](repeating: 0, count: bottomN)
+        var scrollFree = [Double](repeating: 0, count: scrollN)
+
+        let aa = String(format: "%02X", Int((1 - min(max(style.opacity, 0.1), 1.0)) * 255))
+        let outline = String(format: "%.1f", min(max(style.outline, 0), 5))
+        let fontName = style.font.replacingOccurrences(of: ",", with: " ")
+        let header = """
         [Script Info]
         ScriptType: v4.00+
         PlayResX: 1920
@@ -287,76 +387,88 @@ enum DanmakuAss {
 
         [V4+ Styles]
         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-        Style: Danmaku, PingFang SC, 40, &H00FFFFFF, &H00FFFFFF, &H00000000, &H64000000, 0, 0, 0, 0, 100, 100, 0, 0, 1, 2, 0, 2, 10, 10, 10, 1
+        Style: Danmaku,\(fontName),\(Int(base)),&H\(aa)FFFFFF,&H\(aa)FFFFFF,&H\(aa)000000,&H\(aa)000000,0,0,0,0,100,100,0,0,1,\(outline),0,7,0,0,0,1
 
         [Events]
         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         """
 
-        // 版面分区，互不重叠：顶部固定 3 轨 / 滚动 11 轨 / 底部固定 3 轨
-        let topLaneY = [52, 104, 156]
-        let rollLaneY = (0..<15).map { 210 + $0 * 44 }
-        let bottomLaneY = [1024, 972, 920]
-        // 每条轨道记"上一条什么时候飞完"，飞完之前不再进新的，避免压字
-        var topFree = [Double](repeating: 0, count: topLaneY.count)
-        var rollFree = [Double](repeating: 0, count: rollLaneY.count)
-        var bottomFree = [Double](repeating: 0, count: bottomLaneY.count)
-        let rollSpeed = 260.0   // 像素/秒，1920 宽大约 7～9 秒飞完一条
+        var lines: [String] = []
+        lines.reserveCapacity(items.count)
         var dropped = 0
 
         for it in items {
-            let start = time(it.time)
-            // ASS 的 &HBBGGRR：接口给的十进制颜色是 RGB，必须换序，否则红色弹幕会渲染成绿色
+            let t = it.time
+            let fs = Int(min(max(Double(it.size) * base / 25.0, 12), fsCap).rounded())
+            // ASS 颜色是 &HBBGGRR&，XML 给的是 0xRRGGBB，必须换序
             let rgb = it.color & 0xFFFFFF
-            let r = (rgb >> 16) & 0xFF
-            let g = (rgb >> 8) & 0xFF
-            let b = rgb & 0xFF
-            let colorHex = String(format: "&H00%02X%02X%02X&", b, g, r)
-            // 花括号和反斜杠必须清掉：{} 会开启 ass 覆盖块，\N \h 这类会被 libass 当控制符
-            let text = it.text.replacingOccurrences(of: "\\", with: "＼")
-                               .replacingOccurrences(of: "{", with: "｛")
-                               .replacingOccurrences(of: "}", with: "｝")
-                               .replacingOccurrences(of: "\n", with: " ")
-            var line = ""
+            let color = String(format: "\\c&H%02X%02X%02X&", rgb & 0xFF, (rgb >> 8) & 0xFF, (rgb >> 16) & 0xFF)
+            // 花括号和反斜杠会被 libass 当成覆盖标签，必须替换
+            let text = it.text
+                .replacingOccurrences(of: "\\", with: "＼")
+                .replacingOccurrences(of: "{", with: "｛")
+                .replacingOccurrences(of: "}", with: "｝")
+                .replacingOccurrences(of: "\n", with: " ")
+            let start = time(t)
+
             switch it.mode {
-            case 4: // 底部固定
-                guard let lane = bottomFree.firstIndex(where: { $0 <= it.time }) else { dropped += 1; continue }
-                bottomFree[lane] = it.time + 4.5
-                let end = time(it.time + 4.5)
-                line = "Dialogue: 0,\(start),\(end),Danmaku,,0,0,0,,{\\an2\\pos(960,\(bottomLaneY[lane]))\\c\(colorHex)\\fs\(it.size)}\(text)"
+            case 4: // 底部固定：从最底行往上找
+                guard style.showBottom,
+                      let i = firstFree(bottomFree, at: t, reversed: true) else { dropped += 1; continue }
+                bottomFree[i] = t + fixedHold
+                let y = laneY(laneCount - bottomN + i)
+                lines.append("Dialogue: 0,\(start),\(time(t + fixedHold)),Danmaku,,0,0,0,,{\\an8\\pos(960,\(y))\(color)\\fs\(fs)}\(text)")
             case 5: // 顶部固定
-                guard let lane = topFree.firstIndex(where: { $0 <= it.time }) else { dropped += 1; continue }
-                topFree[lane] = it.time + 4.5
-                let end = time(it.time + 4.5)
-                line = "Dialogue: 0,\(start),\(end),Danmaku,,0,0,0,,{\\an8\\pos(960,\(topLaneY[lane]))\\c\(colorHex)\\fs\(it.size)}\(text)"
-            default: // 1/2/3/6 等滚动
-                let w = textWidth(text, size: it.size)
-                let dur = max(4.0, (1920 + w) / rollSpeed)
-                guard let lane = rollFree.firstIndex(where: { $0 <= it.time }) else { dropped += 1; continue }
-                // 轨道何时能再进一条：前一条的尾巴完全离开右边缘即可，不用等它飞完
-                rollFree[lane] = it.time + w / rollSpeed + 0.35
-                let end = time(it.time + dur)
-                // \an1 左下锚点：\move 的 x 才是文字左边缘，否则默认居中锚点会让半条弹幕在画面外
-                line = "Dialogue: 0,\(start),\(end),Danmaku,,0,0,0,,{\\an1\\move(1920,\(rollLaneY[lane]),\(-Int(w)),\(rollLaneY[lane]))\\c\(colorHex)\\fs\(it.size)}\(text)"
+                guard style.showTop,
+                      let i = firstFree(topFree, at: t) else { dropped += 1; continue }
+                topFree[i] = t + fixedHold
+                let y = laneY(i)
+                lines.append("Dialogue: 0,\(start),\(time(t + fixedHold)),Danmaku,,0,0,0,,{\\an8\\pos(960,\(y))\(color)\\fs\(fs)}\(text)")
+            default: // 滚动
+                guard style.showScroll,
+                      let i = firstFree(scrollFree, at: t) else { dropped += 1; continue }
+                let w = textWidth(text, size: fs)
+                // 上一条的尾巴离开右边缘（w / speed 秒）即可放下一条，同速不会追尾
+                scrollFree[i] = t + w / speed + 0.15
+                let dur = (1920 + w) / speed
+                let y = laneY(topN + i)
+                lines.append("Dialogue: 0,\(start),\(time(t + dur)),Danmaku,,0,0,0,,{\\an7\\move(1920,\(y),\(-Int(w)),\(y))\(color)\\fs\(fs)}\(text)")
             }
-            header += line + "\n"
         }
+
         if dropped > 0 {
             LogStore.shared.info("弹幕", "布局", "轨道满了丢弃 \(dropped) 条，避免压字")
         }
-        return header
+        return header + lines.joined(separator: "\n") + "\n"
     }
 
-    /// 估算文字宽度：中文按 1 个字宽、ASCII 按 0.55
+    /// 返回第一条在 t 时刻空闲的轨道；reversed 时从下往上找
+    private static func firstFree(_ free: [Double], at t: Double, reversed: Bool = false) -> Int? {
+        let order = reversed ? Array(free.indices.reversed()) : Array(free.indices)
+        return order.first { free[$0] <= t }
+    }
+
     private static func textWidth(_ s: String, size: Int) -> Double {
         var w = 0.0
+        let f = Double(size)
         for ch in s {
-            w += ch.isASCII ? Double(size) * 0.62 : Double(size) * 1.08
+            w += ch.isASCII ? f * 0.62 : f * 1.08
         }
-        return max(80, w + 12)   // 描边与字距的余量
+        return max(80, w + 12)
     }
 
+    /// 兼容旧调用方；新代码请用 parse + render
+    static func convert(xml: String, style: DanmakuStyle = DanmakuStyle.load()) -> String {
+        render(items: parse(xml: xml), style: style)
+    }
+
+    /// 秒 → ass 时间 H:MM:SS.cc
+    private static func time(_ s: Double) -> String {
+        let t = max(0, Int(s * 100))
+        let cc = t % 100, sec = (t / 100) % 60, min = (t / 6000) % 60, hr = t / 360000
+        return String(format: "%d:%02d:%02d.%02d", hr, min, sec, cc)
+    }
     /// 正则解析不会自动解 XML 实体，弹幕里 @某人、<3、&quot; 很常见，必须手动还原
     static func decodeEntities(_ s: String) -> String {
         guard s.contains("&") else { return s }
@@ -370,7 +482,7 @@ enum DanmakuAss {
             var cursor = 0
             for m in re.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
                 out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
-                let hex = ns.substring(with: m.range(at: 1)).isEmpty == false
+                let hex = !ns.substring(with: m.range(at: 1)).isEmpty
                 let digits = ns.substring(with: m.range(at: 2))
                 if let code = UInt32(digits, radix: hex ? 16 : 10), let u = Unicode.Scalar(code) {
                     out.append(Character(u))
@@ -381,12 +493,5 @@ enum DanmakuAss {
             t = out
         }
         return t
-    }
-
-    /// 秒 → ass 时间 H:MM:SS.cc
-    private static func time(_ s: Double) -> String {
-        let t = max(0, Int(s * 100))
-        let cc = t % 100, sec = (t / 100) % 60, min = (t / 6000) % 60, hr = t / 360000
-        return String(format: "%d:%02d:%02d.%02d", hr, min, sec, cc)
     }
 }

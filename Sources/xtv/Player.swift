@@ -213,8 +213,44 @@ final class MPVEngine {
 
     func stop() {
         pollTask?.cancel(); pollTask = nil
-        if let p = process, p.isRunning { p.terminate() }
+        if let p = process, p.isRunning {
+            let pid = p.processIdentifier
+            p.terminate()                       // SIGTERM：让 mpv 正常收窗口
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                // 网络流卡在打开阶段时 SIGTERM 会拖，2 秒后强杀，避免留下孤儿窗口
+                if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+            }
+        }
         process = nil
+    }
+
+    /// 启动时清理上一次运行遗留的 mpv（App 崩溃/强退时子进程不会被自动带走）
+    static func killOrphans() {
+        guard let bin = binaryURL()?.path else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        task.arguments = ["-f", bin]
+        let pipe = Pipe(); task.standardOutput = pipe
+        try? task.run(); task.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        for line in out.split(separator: "\n") {
+            guard let pid = Int32(line.trimmingCharacters(in: .whitespaces)), pid != me else { continue }
+            // 本进程自己起的 mpv 用 xtv-mpv-ipc-<本进程pid>.sock，其余都是孤儿
+            if let args = Self.args(of: pid), args.contains("xtv-mpv-ipc-\(me).sock") { continue }
+            kill(pid, SIGKILL)
+            LogStore.shared.info("播放", "", "清理遗留 mpv 进程 \(pid)")
+        }
+    }
+
+    private static func args(of pid: Int32) -> String? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/ps")
+        task.arguments = ["-o", "args=", "-p", String(pid)]
+        let pipe = Pipe(); task.standardOutput = pipe
+        guard (try? task.run()) != nil else { return nil }
+        task.waitUntilExit()
+        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
     }
 
     /// 每 4 秒经 IPC 问一次进度，供历史续播使用
@@ -467,6 +503,74 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
     private var currentStartAt: Double = 0
     /// 当前弹幕文件路径（mpv 内核生效）
     private var currentDanmaku: String = UserDefaults.standard.string(forKey: SettingsKey.danmaku) ?? ""
+    /// 本次播放匹配到的原始弹幕 XML 与 episodeId：面板改设置时用它重排，不必重新请求
+    private var danmakuXML: String = ""
+    private var danmakuEid: Int = 0
+    /// 当前弹幕轨道：文件路径、mpv 里的 sid、重排版次（防止乱序回写）
+    private var danmakuPath: String?
+    private var danmakuSid: Int?
+    private var danmakuRev = 0
+    /// 上一次匹配用的片名与集数，「重新匹配」按钮复用它
+    private var lastDanmakuQuery: (name: String, episode: String)?
+
+    var hasDanmakuData: Bool { !danmakuXML.isEmpty }
+
+    /// 播放中切集：不重启 mpv，用 loadfile 换片，再按 Monica 的顺序重挂弹幕。
+    @MainActor
+    func switchTo(url: String, title: String, headers: [String: String],
+                  vodName: String, episodeName: String) async {
+        danmakuRev += 1              // 让上一集还在跑的 render 作废
+        let oldSid = danmakuSid
+        danmakuSid = nil
+        danmakuPath = nil
+        danmakuXML = ""
+        danmakuEid = 0
+        currentURL = url
+        currentTitle = title
+        currentHeaders = headers
+        currentStartAt = 0
+        lastFailure = ""
+        window?.title = title
+
+        guard activeEngine == .mpv, MPVEngine.shared.pid > 0 else {
+            play(url: url, title: title, headers: headers, engine: .mpv)
+            return
+        }
+        if let sid = oldSid { MPVEngine.sendCommand(["sub-remove", String(sid)]) }
+        guard MPVEngine.sendCommand(["loadfile", url, "replace"]) else {
+            // socket 掉了：退回重启进程，至少能看
+            play(url: url, title: title, headers: headers, engine: .mpv)
+            return
+        }
+        await Self.waitForNewFile()
+        let st = DanmakuStyle.load()
+        MPVEngine.sendCommand(["set_property", "sub-delay", String(st.delay)])
+        MPVEngine.sendCommand(["set_property", "sub-visibility", Self.danmakuHidden ? "no" : "yes"])
+        loadDanmaku(vodName: vodName, episode: episodeName)
+        NotificationCenter.default.post(name: .xtvEpisodeChanged, object: nil)
+    }
+
+    /// 等 loadfile 真的换好：time-pos 连续两次能读且不再剧烈回跳
+    static func waitForNewFile(timeout: Double = 8) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        var last: Double = -1
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if let r = MPVEngine.sendCommandReply(["get_property", "time-pos"]),
+               r["error"] as? String == "success",
+               let d = r["data"] as? Double {
+                if last >= 0, abs(d - last) < 6, d >= 0 { return }
+                last = d
+            }
+        }
+    }
+
+    @MainActor
+    func rematchDanmaku() {
+        guard let q = lastDanmakuQuery else { return }
+        danmakuXML = ""; danmakuEid = 0
+        loadDanmaku(vodName: q.name, episode: q.episode)
+    }
 
     /// 默认内核（设置面板里改，auto 表示按格式判断）
     var preferredEngine: PlayerEngine {
@@ -671,6 +775,9 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
             watchMPVWindow()
             // mpv 窗口是独立进程窗口，标题栏按钮点不到，用悬浮信息面板承载音轨/字幕/码率/弹幕
             PlaybackInfoPanel.shared.show()
+            // 画面右上角留一个「弹幕」小入口，面板收起来也点得到
+            PlaybackOverlayBar.shared.show()
+            DanmakuPanel.shared.relayout()
         } catch {
             // mpv 再失败就退回系统，并提示
             if let u = URL(string: currentURL) {
@@ -739,6 +846,12 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         dm.toolTip = "加载本地 .ass / .srt 弹幕字幕（mpv 内核）"
         stack.addArrangedSubview(dm)
 
+        let dmSet = NSButton(title: "弹幕设置", target: self, action: #selector(openDanmakuPanel))
+        dmSet.controlSize = .small
+        dmSet.bezelStyle = .rounded
+        dmSet.toolTip = "延迟 / 字号 / 描边 / 速度 / 透明度 / 显示区域 / 筛选"
+        stack.addArrangedSubview(dmSet)
+
         let info = NSButton(title: "信息", target: self, action: #selector(toggleInfo))
         info.controlSize = .small
         info.bezelStyle = .rounded
@@ -761,6 +874,10 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
 
     @objc private func toggleInfo() {
         PlaybackInfoPanel.shared.toggle()
+    }
+
+    @objc private func openDanmakuPanel() {
+        DanmakuPanel.shared.toggle()
     }
 
     @objc private func openExternal(_ item: NSMenuItem) {
@@ -804,6 +921,7 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
 
     /// 按片名+集数从弹幕 API 拉取弹幕并热加载（不阻塞播放）
     func loadDanmaku(vodName: String, episode: String) {
+        lastDanmakuQuery = (vodName, episode)
         let configured = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
             .trimmingCharacters(in: .whitespaces)
         // 没配置就用内置公共源，用户开箱即用；配置了以自己的为准
@@ -813,11 +931,15 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         }
         Task { @MainActor in
             do {
-                let ass = try await DanmakuClient.fetchAss(base: api, fileName: vodName, episode: episode)
+                let (xml, eid) = try await DanmakuClient.fetchXML(base: api, fileName: vodName, episode: episode)
+                self.danmakuXML = xml
+                self.danmakuEid = eid
+                let ass = try self.writeDanmakuAss()
                 guard FileManager.default.fileExists(atPath: ass) else {
                     LogStore.shared.warn("弹幕", vodName, "弹幕文件没写成功：\(ass)")
                     return
                 }
+                self.currentDanmaku = ass
                 guard self.activeEngine == .mpv, MPVEngine.shared.pid > 0 else {
                     LogStore.shared.info("弹幕", vodName, "弹幕已取到（\(episode)），当前不是 mpv 内核，切到 mpv 才显示")
                     return
@@ -826,6 +948,10 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
                 for attempt in 0..<15 {
                     if let r = MPVEngine.sendCommandReply(["sub-add", ass, "select"]) {
                         if (r["error"] as? String) == "success" {
+                            self.danmakuPath = ass
+                            self.danmakuSid = Self.subTrackId(externalPath: ass)
+                            // 用户可能已经设过延迟，新轨道要重新应用
+                            _ = MPVEngine.sendCommand(["set_property", "sub-delay", String(DanmakuStyle.load().delay)])
                             LogStore.shared.info("弹幕", vodName, "已加载 \(episode)\(attempt > 0 ? "（重试 \(attempt) 次）" : "")")
                         } else {
                             let why = (r["error"] as? String) ?? "未知错误"
@@ -841,6 +967,96 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
                 LogStore.shared.warn("弹幕", vodName, msg)
             }
         }
+    }
+
+    /// 用当前「弹幕设置」把 XML 重排成 ass：改字号/速度/透明度/延迟后调这里，再用 sub-reload 生效
+    @MainActor
+    @discardableResult
+    func writeDanmakuAss() throws -> String {
+        guard !danmakuXML.isEmpty else { throw DanmakuError.empty }
+        let ass = DanmakuAss.convert(xml: danmakuXML)
+        guard !ass.isEmpty else { throw DanmakuError.empty }
+        let path = (NSTemporaryDirectory() as NSString).appendingPathComponent("xtv-danmaku-\(danmakuEid > 0 ? danmakuEid : 0).ass")
+        try ass.write(toFile: path, atomically: true, encoding: .utf8)
+        return path
+    }
+
+    /// 面板改完立刻生效，不用重新匹配、不用重开播放
+    @MainActor
+    func refreshDanmakuStyle() {
+        guard !danmakuXML.isEmpty else { return }
+        danmakuRev += 1
+        let rev = danmakuRev
+        let xml = danmakuXML
+        let style = DanmakuStyle.load()
+        let oldPath = danmakuPath
+        let oldSid = danmakuSid
+        let eid = danmakuEid
+        // 后台重排：1.5 万条在主线程解析会掉帧
+        Task.detached(priority: .utility) {
+            let ass = DanmakuAss.render(items: DanmakuAss.parse(xml: xml), style: style)
+            let path = (NSTemporaryDirectory() as NSString)
+                .appendingPathComponent("xtv-danmaku-\(eid)-r\(rev).ass")
+            try? ass.write(toFile: path, atomically: true, encoding: .utf8)
+            await MainActor.run { [weak self] in
+                guard let self, self.danmakuRev == rev else { return }
+                guard self.activeEngine == .mpv, MPVEngine.shared.pid > 0 else { return }
+                // 新文件新轨道，再删旧轨：不依赖 mpv 是否缓存过同名文件，也不会堆轨道
+                let added = MPVEngine.sendCommandReply(["sub-add", path, "select"])
+                self.danmakuPath = path
+                self.currentDanmaku = path
+                self.danmakuSid = Self.subTrackId(externalPath: path)
+                if let s = oldSid, s != self.danmakuSid {
+                    _ = MPVEngine.sendCommandReply(["sub-remove", "\(s)"])
+                }
+                if let p = oldPath, p != path { try? FileManager.default.removeItem(atPath: p) }
+                _ = MPVEngine.sendCommand(["set_property", "sub-delay", String(style.delay)])
+                _ = MPVEngine.sendCommand(["set_property", "sub-visibility",
+                                           Self.danmakuHidden ? "no" : "yes"])
+                if (added?["error"] as? String) != "success" {
+                    LogStore.shared.warn("弹幕", "设置", "新弹幕轨道没挂上，沿用旧轨道")
+                } else {
+                    LogStore.shared.info("弹幕", "设置", "已按新设置重排（第 \(rev) 版）")
+                }
+            }
+        }
+    }
+
+    /// 只改延迟：mpv 属性，零重排
+    @MainActor
+    func applyDanmakuDelay() {
+        guard MPVEngine.shared.pid > 0 else { return }
+        _ = MPVEngine.sendCommand(["set_property", "sub-delay", String(DanmakuStyle.load().delay)])
+    }
+
+    static var danmakuHidden: Bool {
+        UserDefaults.standard.object(forKey: "xtv.dmHidden") as? Bool ?? false
+    }
+
+    /// 从 mpv 的 track-list 里找这条字幕文件的 sid
+    static func subTrackId(externalPath: String) -> Int? {
+        var reply: [String: Any]?
+        for _ in 0..<3 {
+            reply = MPVEngine.sendCommandReply(["get_property", "track-list"])
+            if let data = reply?["data"] as? [[String: Any]], !data.isEmpty {
+                for t in data {
+                    let ext = (t["external-filename"] as? String) ?? (t["external-filename"] as? NSString).map(String.init) ?? ""
+                    if ext == externalPath, let id = t["id"] as? Int { return id }
+                    if ext == externalPath, let id = t["id"] as? Int64 { return Int(id) }
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+        return nil
+    }
+
+    /// 临时开关弹幕（不删文件，随时切回来）
+    @MainActor
+    func toggleDanmakuVisible() {
+        guard MPVEngine.shared.pid > 0 else { return }
+        let on = !(UserDefaults.standard.object(forKey: "xtv.dmHidden") as? Bool ?? false)
+        UserDefaults.standard.set(on, forKey: "xtv.dmHidden")
+        _ = MPVEngine.sendCommand(["set", "sub-visibility", on ? "no" : "yes"])
     }
 
     /// mpv 窗口是独立进程的窗口，起播后要确保它被带到最前面；
@@ -904,6 +1120,9 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         window?.orderOut(nil)
         MPVEngine.shared.stop()
         PlaybackInfoPanel.shared.hide()
+        DanmakuPanel.shared.hide()
+        EpisodePanel.shared.hide()
+        PlaybackOverlayBar.shared.hide()
     }
 
     func windowWillClose(_ notification: Notification) {

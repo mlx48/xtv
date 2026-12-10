@@ -3,6 +3,7 @@ import AppKit
 
 @main
 struct XTVApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var store = AppStore()
 
     var body: some Scene {
@@ -16,6 +17,19 @@ struct XTVApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {}
         }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 上一次如果崩溃/强退，内置 mpv 会变成孤儿窗口留在 Dock 里
+        MPVEngine.killOrphans()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // mpv 与 sidecar 都是独立进程，正常退出必须显式收掉
+        MPVEngine.shared.stop()
+        Sidecar.shared.stop()
     }
 }
 

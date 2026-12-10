@@ -72,6 +72,16 @@ struct PlaybackInfoView: View {
 
             Text("弹幕").font(.subheadline.bold())
             Button {
+                DanmakuPanel.shared.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3")
+                    Text("弹幕设置（延迟/字号/速度/筛选）")
+                    Spacer()
+                }.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).font(.callout)
+            Button {
                 PlayerWindow.shared.pickDanmaku()
             } label: {
                 HStack(spacing: 6) {

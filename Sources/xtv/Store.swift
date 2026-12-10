@@ -46,6 +46,10 @@ final class AppStore: ObservableObject {
     }
 
     init() {
+        // 播放窗口里的选集面板点了某一集 → 这里取真实地址并换片
+        PlaybackSession.shared.onSwitch = { [weak self] idx in
+            Task { await self?.switchEpisode(to: idx) }
+        }
         PlayerWindow.shared.onFailure = { [weak self] msg in
             // 自动换线路期间不弹窗，只在状态栏提示；全部失败后由 play() 统一弹一次
             guard let self else { return }
@@ -372,6 +376,10 @@ final class AppStore: ObservableObject {
                                                               engine: engine,
                                                               startAt: startAt)
                 if ok {
+                    // 记下这次播放的会话，播放窗口的选集面板靠它列全集
+                    if let ei = vod.playURLs[idx].firstIndex(where: { $0.name == ep.name }) {
+                        PlaybackSession.shared.start(vod: vod, flag: f, episodes: vod.playURLs[idx], index: ei)
+                    }
                     touchHistory(siteKey: siteKey, vod: vod, ep: ep, flag: f, pos: startAt, duration: h?.duration ?? 0)
                     watchPlayback(session: session, siteKey: siteKey, vod: vod, flag: f, ep: ep)
                     PlayerWindow.shared.loadDanmaku(vodName: vod.name, episode: ep.name)
@@ -390,6 +398,28 @@ final class AppStore: ObservableObject {
             ? "这部片的 \(order.count) 条线路都试过了，都播不了。\n最后一条的原因：\(lastReason)"
             : "播放失败：\(lastReason)"
         LogStore.shared.error("播放", selectedSite?.name ?? "", "\(vod.name)：\(lastReason)")
+    }
+
+    /// 播放中切集：按当前线路取新一集的真实地址，交给播放窗口用 loadfile 换片
+    func switchEpisode(to index: Int) async {
+        let s = PlaybackSession.shared
+        guard let vod = s.vod, index >= 0, index < s.episodes.count else { return }
+        let ep = s.episodes[index]
+        guard index != s.currentIndex else { return }
+        let gen = s.generation
+        do {
+            let t = try await resolvePlayTarget(episode: ep, flag: s.flag, vod: vod)
+            guard gen == s.generation else { return }   // 期间又点了别的集，丢弃
+            s.setIndex(index)
+            await PlayerWindow.shared.switchTo(url: t.url,
+                                               title: "\(vod.name) · \(ep.name)",
+                                               headers: t.headers,
+                                               vodName: vod.name,
+                                               episodeName: ep.name)
+            touchHistory(siteKey: selectedSite?.key ?? "", vod: vod, ep: ep, flag: s.flag, pos: 0, duration: 0)
+        } catch {
+            statusMessage = "切集失败：\(Self.friendly(error))"
+        }
     }
 
     func openInExternalPlayer(_ player: ExternalPlayer, episode: Episode, flag: String, vod: Vod) async {
