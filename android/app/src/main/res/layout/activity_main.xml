@@ -48,6 +48,13 @@
             android:textSize="12sp" />
 
         <Button
+            android:id="@+id/remoteBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:text="远程"
+            android:textSize="12sp" />
+
+        <Button
             android:id="@+id/dmBase"
             android:layout_width="wrap_content"
             android:layout_height="40dp"

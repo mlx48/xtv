@@ -24,6 +24,13 @@ object Store {
         prefs(c).edit().putString("sources", all.joinToString("\n")).apply()
     }
 
+    /** 远程引擎地址（桌面端 / Docker / Windows 版），留空表示本机直连 JSON 源 */
+    fun remote(c: Context): String = prefs(c).getString("remote", "") ?: ""
+
+    fun setRemote(c: Context, url: String) {
+        prefs(c).edit().putString("remote", url.trim()).apply()
+    }
+
     fun danmakuBase(c: Context): String = prefs(c).getString("dmBase", "") ?: ""
 
     fun setDanmakuBase(c: Context, base: String) {

@@ -46,7 +46,8 @@ class DetailActivity : AppCompatActivity() {
         val id = intent.getStringExtra("id") ?: return
         val site = Store.site
         val cfg = Store.config
-        if (site == null || cfg == null || site.key != siteKey) {
+        // 远程模式下没有本地配置对象，只要站点是同一台服务器的站点就继续
+        if (site == null || site.key != siteKey || (cfg == null && site.api != Remote.MARK)) {
             status.text = "站点状态丢了，回上一页重进"
             return
         }
@@ -149,15 +150,21 @@ object ImgLoader {
 
     fun load(view: ImageView, url: String) {
         if (url.isBlank()) return
-        val clean = url.substringBefore("@Referer=")
+        // /img?u=… 是服务端图片代理，@Referer 后缀要原样带给它；普通直连图片才拆后缀改发请求头
+        val proxied = url.contains("/img?u=")
+        val clean = if (proxied) url else url.substringBefore("@Referer=")
         cache[clean]?.let { view.setImageBitmap(it); return }
         view.setImageResource(android.R.color.transparent)
         view.tag = clean
         Thread {
             try {
-                val req = okhttp3.Request.Builder().url(clean)
+                val b = okhttp3.Request.Builder().url(clean)
                     .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile")
-                    .build()
+                if (!proxied) {
+                    url.substringAfter("@Referer=", "").substringBefore("@").takeIf { it.isNotBlank() }
+                        ?.let { b.header("Referer", it) }
+                }
+                val req = b.build()
                 http.newCall(req).execute().use { r ->
                     val bytes = r.body?.bytes() ?: return@use
                     val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
@@ -166,7 +173,8 @@ object ImgLoader {
                         view.post { if (view.tag == clean) view.setImageBitmap(bmp) }
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                android.util.Log.e("xtv", "图片失败 $clean", e)
             }
         }.start()
     }

@@ -185,10 +185,12 @@ docker compose up -d --build      # 或者直接 docker run -p 8080:8080 ghcr.io
 cd android && ./gradlew assembleDebug     # 产物 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-- 支持 JSON 采集源（`ac=list` / `ac=detail` 协议）的首页、分类、搜索、详情、选集；
+- 两种取数模式：
+  - **本机 JSON 源**：直接按 `ac=list` / `ac=detail` 协议采集，不依赖电脑；
+  - **远程引擎**（推荐，能跑 jar 源）：点「远程」填电脑上 xtv / Docker / Windows 版的地址（如 `http://192.0.2.10:8080`），所有解析都在电脑上做，手机只拿结果，图片与播放也走服务端代理，所以 jar 加密源、防盗链都能用；
 - 播放走 ExoPlayer（mp4 / m3u8），弹幕层是自己写的 Canvas 逐帧渲染，字号 14–72 可调；
 - 触屏适配：海报网格按屏宽自适应列数（手机竖屏 3 列，横屏/平板更多），选集格子最小 40pt 高；
-- **不支持 `csp_` 开头的 jar 加密源**：手机端跑不了 Java 引擎，遇到会明确提示。你那份 97 站的源大部分是 jar 源，在手机上能用的主要是 JSON 源。
+- **本机模式不支持 `csp_` 开头的 jar 加密源**：Android 的 DexClassLoader 能加载 dex，但爬虫还依赖整个 TVBox 运行时（`com.github.catvod.crawler.Spider` 等），没有完整运行时跑不起来；遇到会明确提示改用远程引擎。你那份 97 站的源全是 jar 源，所以手机端建议开远程模式。
 
 ## Windows 版（免安装 zip）
 

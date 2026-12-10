@@ -59,6 +59,7 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.addSource).setOnClickListener { askSource() }
         findViewById<Button>(R.id.dmBase).setOnClickListener { askDanmakuBase() }
+        findViewById<Button>(R.id.remoteBtn).setOnClickListener { askRemote() }
         findViewById<Button>(R.id.searchBtn).setOnClickListener { doSearch() }
 
         spinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -106,6 +107,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun askRemote() {
+        val input = EditText(this).apply {
+            hint = "http://192.0.2.10:8080"
+            setText(Store.remote(this@MainActivity))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("远程引擎")
+            .setMessage("填电脑上 xtv / Docker / Windows 版的地址，就能用 jar 加密源；留空则只用本机 JSON 源。")
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                Store.setRemote(this, input.text.toString())
+                loadSites()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun askDanmakuBase() {
         val input = EditText(this).apply {
             hint = "https://你的弹幕服务/dm"
@@ -125,6 +143,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadSites() {
         lifecycleScope.launch {
+            if (Remote.enabled()) {
+                status.text = "连远程引擎…"
+                try {
+                    sites = withContext(Dispatchers.IO) { Remote.sites() }
+                    configs = emptyList()
+                    spinner.adapter = ArrayAdapter(
+                        this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                        sites.map { it.name.ifBlank { it.key } }
+                    )
+                    status.text = "远程 ${Store.remote(this@MainActivity)} · ${sites.size} 个站点"
+                    empty.text = if (sites.isEmpty()) "远程引擎没加载到站点，先在电脑端加源" else ""
+                } catch (e: Exception) {
+                    status.text = ""
+                    empty.text = "连不上远程引擎：${e.message}"
+                }
+                return@launch
+            }
             val urls = Store.sources(this@MainActivity)
             if (urls.isEmpty()) return@launch
             status.text = "加载站点…"
