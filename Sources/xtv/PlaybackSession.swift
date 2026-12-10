@@ -14,6 +14,14 @@ final class PlaybackSession {
 
     /// 用户点了某一集 → AppStore 取真实地址并换片
     var onSwitch: ((Int) -> Void)?
+    /// 单次会话自己的换集器（Emby 等外部内嵌源用），优先于 onSwitch
+    var switchHandler: ((Int) -> Void)?
+
+    /// 选集面板统一走这里：谁开的会话谁负责换集
+    func switchTo(_ i: Int) {
+        guard i >= 0, i < episodes.count, i != currentIndex else { return }
+        if let h = switchHandler { h(i) } else { onSwitch?(i) }
+    }
 
     var vodName: String { vod?.name ?? "" }
     var hasEpisodes: Bool { episodes.count > 1 }
@@ -23,24 +31,34 @@ final class PlaybackSession {
     }
 
     func start(vod: Vod, flag: String, episodes: [Episode], index: Int) {
+        self.switchHandler = nil
         self.vod = vod
         self.flag = flag
         self.episodes = episodes
         self.currentIndex = max(0, min(index, max(0, episodes.count - 1)))
         generation += 1
+        notify()
     }
 
     func setIndex(_ i: Int) {
         guard i >= 0, i < episodes.count else { return }
         currentIndex = i
         generation += 1
+        notify()
     }
 
     func clear() {
+        switchHandler = nil
         vod = nil
         flag = ""
         episodes = []
         currentIndex = 0
         generation += 1
+        notify()
+    }
+
+    /// 选集面板靠这条通知刷新高亮，别让它显示「正在播放」错位
+    private func notify() {
+        NotificationCenter.default.post(name: .xtvEpisodeChanged, object: nil)
     }
 }

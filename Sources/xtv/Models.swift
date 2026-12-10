@@ -70,7 +70,24 @@ struct TVConfig {
                 }
             }
         }
-        guard let obj = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+        let any = try? JSONSerialization.jsonObject(with: raw)
+        let obj: [String: Any]
+        if let dict = any as? [String: Any] {
+            obj = dict
+        } else if let arr = any as? [[String: Any]] {
+            // 有些生态（XPTV 等）的接口只给一个站点数组，没有 spider/lives 外壳：
+            // 按 CMS 采集站（type 1）收下，缺 key 的用名字补一个
+            let sites = arr.enumerated().map { i, s -> [String: Any] in
+                var m = s
+                if m["key"] == nil {
+                    let name = (m["name"] as? String) ?? "站\(i + 1)"
+                    m["key"] = "s\(i)-" + name
+                }
+                if m["type"] == nil { m["type"] = 1 }
+                return m
+            }
+            obj = ["sites": sites]
+        } else {
             throw NSError(domain: "xtv", code: 1, userInfo: [NSLocalizedDescriptionKey: "配置不是有效的 JSON 对象"])
         }
         var cfg = TVConfig()

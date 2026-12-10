@@ -21,6 +21,9 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var dmView: DanmakuView
     private lateinit var title: TextView
     private lateinit var dmBtn: Button
+    /// 顶部工具条：默认收起，点一下屏幕才出来（3 秒后自动收）
+    private lateinit var topBar: View
+    private val hideBar = Runnable { topBar.visibility = View.GONE }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,6 +37,18 @@ class PlayerActivity : AppCompatActivity() {
         title = findViewById(R.id.pTitle)
         dmView = findViewById(R.id.dmView)
         dmBtn = findViewById(R.id.dmToggle)
+        topBar = findViewById(R.id.topBar)
+        topBar.visibility = View.GONE
+        // 移动端：首次点击屏幕出现工具条，再点收起；放着一动不动 3 秒自动收
+        dmView.setOnClickListener {
+            if (topBar.visibility == View.VISIBLE) {
+                topBar.removeCallbacks(hideBar)
+                topBar.visibility = View.GONE
+            } else {
+                revealBar()
+            }
+        }
+        topBar.setOnClickListener { revealBar() }
         title.text = "$vod · $epName"
 
         dmView.fontSize = Store.fontSize(this).toFloat()
@@ -63,6 +78,12 @@ class PlayerActivity : AppCompatActivity() {
                 Toast.makeText(this@PlayerActivity, e.message ?: "播放地址解析失败", Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    private fun revealBar() {
+        topBar.visibility = View.VISIBLE
+        topBar.removeCallbacks(hideBar)
+        topBar.postDelayed(hideBar, 3000)
     }
 
     private fun setFont(delta: Int) {

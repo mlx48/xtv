@@ -24,9 +24,13 @@ enum EmbedPanel: String, CaseIterable {
 /// SwiftUI 面板内容的实际高度随窗口变化，这里做成可观察状态
 final class EmbedOverlayState: ObservableObject {
     @Published var panel: EmbedPanel = .none
+    /// 顶部胶囊条是否露出：鼠标动一下出现，静置几秒自动收（移动端是点一下出现）
+    @Published var barVisible = false
     @Published var danmakuHidden = UserDefaults.standard.object(forKey: "xtv.dmHidden") as? Bool ?? false
 
     var onResize: ((NSSize) -> Void)?
+    /// 面板开关/胶囊显隐变化时通知控制器去做 AppKit 侧的收放
+    var onChromeChange: (() -> Void)?
     /// 面板收起后把键盘焦点还给播放画面（否则空格/方向键不生效）
     var onDismiss: (() -> Void)?
     /// 弹幕设置面板里点「拖动调整」时回调给播放窗口
@@ -35,14 +39,36 @@ final class EmbedOverlayState: ObservableObject {
     func toggle(_ p: EmbedPanel) {
         panel = (panel == p) ? .none : p
         onResize?(panel.size)
-        if panel == .none { onDismiss?() }
+        if panel == .none { hold(); wake(); onDismiss?() }
+        else { hold(); onChromeChange?(); wake() }
     }
 
     func close() {
         panel = .none
         onResize?(panel.size)
+        wake()
         onDismiss?()
     }
+
+    private var hideWork: Task<Void, Never>?
+
+    /// 鼠标晃到播放器上：胶囊条露出来，静置 3 秒自动收
+    func wake() {
+        if !barVisible { barVisible = true }
+        onChromeChange?()
+        hideWork?.cancel()
+        guard panel == .none else { return }
+        hideWork = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard self.panel == .none else { return }
+            self.barVisible = false
+            self.onChromeChange?()
+        }
+    }
+
+    /// 面板打开时取消收起计时
+    func hold() { hideWork?.cancel() }
 }
 
 struct EmbedOverlayView: View {
@@ -50,18 +76,26 @@ struct EmbedOverlayView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            pillBar
+            if state.barVisible {
+                pillBar.transition(.opacity)
+            }
 
             if state.panel != .none {
                 panelBody
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.12), lineWidth: 1))
+                    .environment(\.colorScheme, .dark)
+                    .background(DarkPanelBackground(radius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.14), lineWidth: 1))
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(0)
+        .animation(.easeOut(duration: 0.15), value: state.barVisible)
+        .onHover { over in
+            if over { state.wake() }
+            state.onChromeChange?()
+        }
     }
 
     private var pillBar: some View {
@@ -124,13 +158,53 @@ final class EmbedOverlayController {
         hosting.wantsLayer = false
         container.addSubview(hosting)
         state.onResize = { [weak self] size in self?.layout(size) }
+        state.onChromeChange = { [weak self] in self?.chromeChanged() }
         layout(state.panel.size)
         hosting.isHidden = true
     }
 
-    func show() { hosting.isHidden = false; layout(state.panel.size) }
-    func hide() { hosting.isHidden = true }
+    func show() {
+        hosting.isHidden = false
+        layout(state.panel.size)
+        state.wake()
+    }
+
+    func hide() {
+        hosting.isHidden = true
+        state.barVisible = false
+    }
+
     var isVisible: Bool { !hosting.isHidden }
+
+    /// 鼠标晃进画面 → 露出胶囊条
+    func wake() {
+        if hosting.isHidden {
+            hosting.isHidden = false
+            layout(state.panel.size)
+        }
+        state.wake()
+    }
+
+    /// 控制条整体收起时联动（面板开着就不收）
+    func hideIfIdle() {
+        guard state.panel == .none else { return }
+        state.barVisible = false
+        hosting.isHidden = true
+    }
+
+    /// 胶囊条收了且没开面板，就让浮层整体隐形，鼠标事件交回画面
+    private func chromeChanged() {
+        if state.panel != .none {
+            state.hold()
+            if hosting.isHidden {
+                hosting.isHidden = false
+                layout(state.panel.size)
+            }
+            state.barVisible = true
+        } else if !state.barVisible {
+            hosting.isHidden = true
+        }
+    }
 
     /// 左上角对齐：窗口变大变小时都贴在左上
     func layout(_ size: NSSize) {

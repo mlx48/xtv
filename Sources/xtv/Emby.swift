@@ -48,6 +48,29 @@ struct EmbyItem: Identifiable, Hashable {
     let pic: String
     let seriesId: String?
     let remark: String
+    var rating: Double = 0
+    var progress: Double = 0        // 0…1，已看进度
+    var played: Bool = false
+    var runtime: Double = 0         // 秒
+    var index: Int = 0
+    var season: Int = 0
+    var dateAdded: String = ""
+    var genres: [String] = []
+    var seriesName: String = ""
+
+    var remainText: String {
+        guard runtime > 0, progress > 0.01 else { return "" }
+        let left = runtime * (1 - progress)
+        if left <= 30 { return "" }
+        let m = Int(left / 60)
+        return m >= 60 ? "剩 \(m / 60) 小时 \(m % 60) 分" : "剩 \(m) 分钟"
+    }
+
+    var runtimeText: String {
+        guard runtime > 0 else { return "" }
+        let m = Int(runtime / 60)
+        return m >= 60 ? "\(m / 60) 小时 \(m % 60) 分" : "\(m) 分钟"
+    }
 }
 
 // 登录后得到的会话，所有请求带着它走
@@ -55,6 +78,39 @@ struct EmbySession {
     let base: String
     let token: String        // AccessToken 或 API Key，都放 X-Emby-Token 头
     let userId: String
+}
+
+// MARK: - 排序
+
+enum EmbySort: String, CaseIterable, Identifiable {
+    case dateCreated = "DateCreated"
+    case datePlayed = "DatePlayed"
+    case sortName = "SortName"
+    case year = "ProductionYear"
+    case rating = "CommunityRating"
+    case random = "Random"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .dateCreated: return "最近添加"
+        case .datePlayed: return "最近观看"
+        case .sortName: return "名称"
+        case .year: return "年份"
+        case .rating: return "评分"
+        case .random: return "随机"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .dateCreated: return "clock"
+        case .datePlayed: return "play.circle"
+        case .sortName: return "textformat"
+        case .year: return "calendar"
+        case .rating: return "star"
+        case .random: return "shuffle"
+        }
+    }
 }
 
 enum EmbyClient {
@@ -118,7 +174,13 @@ enum EmbyClient {
     }
 
     static func authHeader() -> String {
-        "MediaBrowser Client=\"xtv\", Device=\"Mac\", DeviceId=\"xtv-\(ProcessInfo.processInfo.processIdentifier)\", Version=\"1.0\""
+        "MediaBrowser Client=\"xtv\", Device=\"Mac\", DeviceId=\"xtv-mac\", Version=\"1.0\""
+    }
+
+    static let fields = "Overview,ProductionYear,CommunityRating,UserData,RunTimeTicks,DateCreated,Genres,OfficialRating,ChildCount,RecursiveItemCount,ImageTags,ParentIndexNumber,IndexNumber,SeriesId,PrimaryImageAspectRatio"
+
+    static func esc(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? s
     }
 
     /// 通用请求：认证统一走 X-Emby-Token 头
@@ -138,26 +200,104 @@ enum EmbyClient {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    static func items(_ ses: EmbySession, parentId: String?, types: String, search: String? = nil) async throws -> [EmbyItem] {
-        var url = "\(ses.base)/emby/Users/\(ses.userId)/Items?Recursive=true&SortBy=SortName&SortOrder=Ascending&Fields=Overview,ProductionYear,PrimaryImageAspectRatio&ImageTypeLimit=1&EnableImageTypes=Primary"
-        if let p = parentId { url += "&ParentId=\(p)" }
+    /// 列表查询：筛选 + 排序 + 分页
+    static func query(_ ses: EmbySession,
+                      parentId: String?,
+                      types: String,
+                      search: String? = nil,
+                      sort: EmbySort = .dateCreated,
+                      ascending: Bool = false,
+                      genres: [String] = [],
+                      years: [String] = [],
+                      ratings: [String] = [],
+                      unplayed: Bool = false,
+                      limit: Int = 200,
+                      start: Int = 0) async throws -> (items: [EmbyItem], total: Int) {
+        var url = "\(ses.base)/emby/Users/\(ses.userId)/Items?Recursive=true&Fields=\(fields)&ImageTypeLimit=1&EnableImageTypes=Primary&Limit=\(limit)&StartIndex=\(start)"
+        if let p = parentId, !p.isEmpty { url += "&ParentId=\(p)" }
         if !types.isEmpty { url += "&IncludeItemTypes=\(types)" }
-        if let q = search, !q.isEmpty { url += "&SearchTerm=\(q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q)" }
+        if let q = search?.trimmingCharacters(in: .whitespaces), !q.isEmpty { url += "&SearchTerm=\(esc(q))" }
+        url += "&SortBy=\(sort.rawValue)&SortOrder=\(ascending ? "Ascending" : "Descending")"
+        if !genres.isEmpty { url += "&Genres=\(genres.map(esc).joined(separator: "%7C"))" }
+        if !years.isEmpty { url += "&Years=\(years.joined(separator: ","))" }
+        if !ratings.isEmpty { url += "&OfficialRatings=\(ratings.map(esc).joined(separator: "%7C"))" }
+        if unplayed { url += "&Filters=IsUnplayed" }
         let j = try await req(url, session: ses)
         let arr = j["Items"] as? [[String: Any]] ?? []
-        return arr.map { map($0, ses) }
+        return (arr.map { map($0, ses) }, j["TotalRecordCount"] as? Int ?? arr.count)
+    }
+
+    /// 继续观看（含剧集单集进度）
+    static func resume(_ ses: EmbySession, limit: Int = 20) async throws -> [EmbyItem] {
+        let url = "\(ses.base)/emby/Users/\(ses.userId)/Items/Resume?MediaTypes=Video&Limit=\(limit)&Fields=\(fields)&ImageTypeLimit=1&EnableImageTypes=Primary"
+        let j = try await req(url, session: ses)
+        return (j["Items"] as? [[String: Any]] ?? []).map { map($0, ses) }
+    }
+
+    /// 最近添加（该接口直接返回数组，不是 {Items:[]}）
+    static func latest(_ ses: EmbySession, parentId: String? = nil, limit: Int = 24) async throws -> [EmbyItem] {
+        var url = "\(ses.base)/emby/Users/\(ses.userId)/Items/Latest?Limit=\(limit)&Fields=\(fields)&ImageTypeLimit=1&EnableImageTypes=Primary"
+        if let p = parentId, !p.isEmpty { url += "&ParentId=\(p)" }
+        guard let u = URL(string: url) else { return [] }
+        var r = URLRequest(url: u); r.timeoutInterval = 20
+        r.setValue("application/json", forHTTPHeaderField: "Accept")
+        r.setValue(ses.token, forHTTPHeaderField: "X-Emby-Token")
+        let (data, _) = try await URLSession.shared.data(for: r)
+        if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            return arr.map { map($0, ses) }
+        }
+        if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let arr = j["Items"] as? [[String: Any]] {
+            return arr.map { map($0, ses) }
+        }
+        return []
     }
 
     static func views(_ ses: EmbySession) async throws -> [EmbyItem] {
         let j = try await req("\(ses.base)/emby/Users/\(ses.userId)/Views", session: ses)
         let arr = j["Items"] as? [[String: Any]] ?? []
-        return arr.map { map($0, ses) }
+        return arr.map { map($0, ses) }.filter { $0.type != "Playlists" && $0.type != "Music" }
     }
 
     static func episodes(_ ses: EmbySession, seriesId: String) async throws -> [EmbyItem] {
-        let j = try await req("\(ses.base)/emby/Shows/\(seriesId)/Episodes?UserId=\(ses.userId)&Fields=Overview,ProductionYear", session: ses)
+        let url = "\(ses.base)/emby/Shows/\(seriesId)/Episodes?UserId=\(ses.userId)&Fields=\(fields)&ImageTypeLimit=1&EnableImageTypes=Primary"
+        let j = try await req(url, session: ses)
         let arr = j["Items"] as? [[String: Any]] ?? []
         return arr.map { map($0, ses) }
+    }
+
+    /// 可选筛选项（类型 / 年份 / 分级）
+    /// 注意：部分第三方 Emby 服务端没有 /Items/Filters，退回 /Genres 与 /Years
+    static func facets(_ ses: EmbySession, parentId: String?, types: String) async throws -> (genres: [String], years: [String], ratings: [String]) {
+        var base = "\(ses.base)/emby/Genres?UserId=\(ses.userId)&Recursive=true"
+        if let p = parentId, !p.isEmpty { base += "&ParentId=\(p)" }
+        if !types.isEmpty { base += "&IncludeItemTypes=\(types)" }
+        var genres: [String] = []
+        if let j = try? await req(base, session: ses), let arr = j["Items"] as? [[String: Any]] {
+            genres = arr.compactMap { $0["Name"] as? String }
+        }
+
+        var years: [String] = []
+        var yurl = "\(ses.base)/emby/Years?UserId=\(ses.userId)&Recursive=true"
+        if let p = parentId, !p.isEmpty { yurl += "&ParentId=\(p)" }
+        if !types.isEmpty { yurl += "&IncludeItemTypes=\(types)" }
+        if let j = try? await req(yurl, session: ses), let arr = j["Items"] as? [[String: Any]] {
+            years = arr.compactMap { ($0["Name"] as? String) ?? ($0["Id"] as? String) }
+                .filter { s in
+                    guard let n = Int(s) else { return false }
+                    return n >= 1900
+                }
+                .sorted { (Int($0) ?? 0) > (Int($1) ?? 0) }
+        }
+
+        var ratings: [String] = []
+        var furl = "\(ses.base)/emby/Items/Filters?UserId=\(ses.userId)"
+        if let p = parentId, !p.isEmpty { furl += "&ParentId=\(p)" }
+        if !types.isEmpty { furl += "&IncludeItemTypes=\(types)" }
+        if let j = try? await req(furl, session: ses) {
+            ratings = j["OfficialRatings"] as? [String] ?? []
+        }
+        return (genres, years, ratings)
     }
 
     static func playURL(_ ses: EmbySession, itemId: String) async throws -> String {
@@ -174,128 +314,198 @@ enum EmbyClient {
         return "\(ses.base)/emby/Videos/\(itemId)/stream?static=true&api_key=\(ses.token)"
     }
 
+    // MARK: 已看标记
+
+    static func markPlayed(_ ses: EmbySession, itemId: String, played: Bool) async {
+        let method = played ? "POST" : "DELETE"
+        _ = try? await req("\(ses.base)/emby/Users/\(ses.userId)/PlayedItems/\(itemId)", session: ses, method: method)
+    }
+
+    // MARK: 播放进度上报
+
+    enum ReportKind: String {
+        case start = "Playing"
+        case progress = "Playing/Progress"
+        case stop = "Playing/Stopped"
+    }
+
+    static func report(_ ses: EmbySession, itemId: String, position: Double, kind: ReportKind) async {
+        let ticks = Int64(max(0, position) * 10_000_000)
+        var body: [String: Any] = [
+            "ItemId": itemId,
+            "PositionTicks": ticks,
+            "CanSeek": true,
+            "PlayMethod": "DirectStream",
+            "PlaySessionId": "xtv-\(ProcessInfo.processInfo.processIdentifier)"
+        ]
+        if kind == .progress || kind == .stop { body["IsPaused"] = false }
+        guard let d = try? JSONSerialization.data(withJSONObject: body) else { return }
+        _ = try? await req("\(ses.base)/emby/Sessions/\(kind.rawValue)", session: ses, method: "POST", body: d)
+    }
+
     static func map(_ d: [String: Any], _ ses: EmbySession) -> EmbyItem {
         let id = d["Id"] as? String ?? ""
         let type = d["Type"] as? String ?? ""
         let year = (d["ProductionYear"] as? Int).map(String.init) ?? ""
-        let idx = d["IndexNumber"] as? Int
+        let ud = d["UserData"] as? [String: Any] ?? [:]
+        let posTicks = (ud["PlaybackPositionTicks"] as? NSNumber)?.doubleValue ?? 0
+        let played = ud["Played"] as? Bool ?? false
+        let runtimeTicks = (d["RunTimeTicks"] as? NSNumber)?.doubleValue ?? 0
+        let runtime = runtimeTicks / 10_000_000
+        var progress: Double = 0
+        if !played, runtimeTicks > 0, posTicks > 0 { progress = min(1, posTicks / runtimeTicks) }
+
+        let seriesId = d["SeriesId"] as? String
+        let hasPrimary = ((d["ImageTags"] as? [String: Any])?["Primary"]) != nil
+        // 剧集本身常常没有封面，退回到剧的海报
+        var picId = id
+        if type == "Episode", !hasPrimary, let sid = seriesId, !sid.isEmpty { picId = sid }
+
+        let index = d["IndexNumber"] as? Int ?? 0
+        let season = d["ParentIndexNumber"] as? Int ?? 0
         var remark = year
-        if type == "Episode", let e = idx { remark = "第\(e)集" }
-        if type == "Series", let sc = d["ChildCount"] as? Int { remark = "\(sc) 集" }
+        switch type {
+        case "Episode":
+            remark = season > 0 ? "S\(season)E\(index)" : "第\(index)集"
+        case "Series":
+            if let sc = d["RecursiveItemCount"] as? Int, sc > 0 { remark = "\(sc) 集" }
+            else if let sc = d["ChildCount"] as? Int, sc > 0 { remark = "\(sc) 集" }
+        case "Season":
+            if let sc = d["ChildCount"] as? Int, sc > 0 { remark = "\(sc) 集" }
+        default:
+            break
+        }
+
         return EmbyItem(
             id: id,
             name: d["Name"] as? String ?? "",
             type: type,
             year: year,
             overview: d["Overview"] as? String ?? "",
-            pic: "\(ses.base)/emby/Items/\(id)/Images/Primary?maxHeight=420&api_key=\(ses.token)",
-            seriesId: d["SeriesId"] as? String,
-            remark: remark)
+            pic: "\(ses.base)/emby/Items/\(picId)/Images/Primary?maxHeight=480&quality=90&api_key=\(ses.token)",
+            seriesId: seriesId,
+            remark: remark,
+            rating: (d["CommunityRating"] as? NSNumber)?.doubleValue ?? 0,
+            progress: progress,
+            played: played,
+            runtime: runtime,
+            index: index,
+            season: season,
+            dateAdded: d["DateCreated"] as? String ?? "",
+            genres: d["Genres"] as? [String] ?? [],
+            seriesName: d["SeriesName"] as? String ?? "")
     }
 }
 
-// MARK: - Emby 浏览视图
+// MARK: - 播放进度上报器（每 10 秒一次，关窗即结算）
 
-struct EmbyView: View {
-    @EnvironmentObject var store: AppStore
-    let server: EmbyServer
-    @State private var ses: EmbySession?
-    @State private var views: [EmbyItem] = []
-    @State private var lib: EmbyItem?
-    @State private var items: [EmbyItem] = []
-    @State private var series: EmbyItem?
-    @State private var eps: [EmbyItem] = []
-    @State private var loading = false
-    @State private var error: String?
-    @State private var query = ""
+@MainActor
+final class EmbyPlayback {
+    static let shared = EmbyPlayback()
+    private var ses: EmbySession?
+    private var itemId = ""
+    private var timer: Timer?
+    private var lastReport = Date.distantPast
+    private var lastPos: Double = 0
+    private var startPos: Double = 0
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                if lib != nil || series != nil {
-                    Button { back() } label: { Image(systemName: "chevron.left") }.buttonStyle(.borderless)
-                }
-                Text(title).font(.title3.bold())
-                Spacer()
-                TextField("搜索本片库…", text: $query)
-                    .textFieldStyle(.roundedBorder).frame(width: 200)
-                    .onSubmit { Task { await search() } }
-            }
-            .padding(.horizontal, 18).padding(.vertical, 12)
-            Divider()
-            if loading { Spacer(); ProgressView().frame(maxWidth: .infinity); Spacer() }
-            else if let e = error {
-                Spacer()
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
-                    Text(e).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    Button("重试") { Task { await load() } }
-                }.frame(maxWidth: .infinity)
-                Spacer()
-            } else {
-                ScrollView { content.padding(18) }
-            }
-        }
-        .task { await load() }
-    }
+    var activeItemId: String { itemId }
 
-    private var title: String {
-        if let s = series { return s.name }
-        if let l = lib { return l.name }
-        return server.name
-    }
-
-    @ViewBuilder private var content: some View {
-        if series != nil {
-            LazyVStack(spacing: 6) {
-                ForEach(eps) { ep in
-                    Button { Task { await play(ep) } } label: {
-                        HStack(spacing: 10) {
-                            AsyncImage(url: URL(string: ep.pic)) { img in img.resizable().aspectRatio(contentMode: .fill) }
-                                placeholder: { Color.gray.opacity(0.2) }
-                                .frame(width: 96, height: 54).clipShape(RoundedRectangle(cornerRadius: 6))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(ep.name).font(.callout).lineLimit(1)
-                                Text(ep.remark).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "play.circle").foregroundStyle(.secondary)
-                        }.padding(8).background(Color(nsColor: .controlBackgroundColor).opacity(0.5)).clipShape(RoundedRectangle(cornerRadius: 8))
-                    }.buttonStyle(.plain)
-                }
-            }
-        } else if lib != nil {
-            grid(items) { it in Task { await open(it) } }
-        } else {
-            grid(views) { it in lib = it; Task { await loadItems() } }
+    func begin(_ s: EmbySession, itemId: String, startAt: Double) {
+        end()
+        self.ses = s
+        self.itemId = itemId
+        self.startPos = startAt
+        self.lastPos = startAt
+        self.lastReport = Date()
+        Task { await EmbyClient.report(s, itemId: itemId, position: startAt, kind: .start) }
+        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+            Task { @MainActor in EmbyPlayback.shared.tick() }
         }
     }
 
-    private func grid(_ arr: [EmbyItem], onTap: @escaping (EmbyItem) -> Void) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14)], spacing: 16) {
-            ForEach(arr) { it in
-                let v = Vod(id: it.id, name: it.name, pic: it.pic, remarks: it.remark, typeName: it.type, year: it.year)
-                VodCard(vod: v).onTapGesture { onTap(it) }
-            }
+    func tick() {
+        guard let s = ses, !itemId.isEmpty else { return }
+        if !PlayerWindow.shared.isOpen { end(); return }
+        let pos = PlayerWindow.shared.positionSeconds()
+        if pos > 0 { lastPos = pos }
+        guard Date().timeIntervalSince(lastReport) >= 10 else { return }
+        lastReport = Date()
+        let p = lastPos
+        Task { await EmbyClient.report(s, itemId: itemId, position: p, kind: .progress) }
+    }
+
+    func end() {
+        timer?.invalidate()
+        timer = nil
+        guard let s = ses, !itemId.isEmpty else { itemId = ""; ses = nil; return }
+        let p = max(lastPos, startPos)
+        let iid = itemId
+        itemId = ""
+        ses = nil
+        Task { await EmbyClient.report(s, itemId: iid, position: p, kind: .stop) }
+    }
+}
+
+// MARK: - 浏览状态
+
+@MainActor
+final class EmbyVM: ObservableObject {
+    @Published var ses: EmbySession?
+    @Published var loading = false
+    @Published var error: String?
+    @Published var views: [EmbyItem] = []
+    @Published var resume: [EmbyItem] = []
+    @Published var latest: [EmbyItem] = []
+    @Published var lib: EmbyItem?
+    @Published var items: [EmbyItem] = []
+    @Published var total = 0
+    @Published var series: EmbyItem?
+    @Published var eps: [EmbyItem] = []
+
+    // 筛选 / 排序
+    @Published var sort: EmbySort = .dateCreated
+    @Published var ascending = false
+    @Published var kind: String = "all"            // all / movie / series
+    @Published var unplayed = false
+    @Published var genres: [String] = []
+    @Published var years: [String] = []
+    @Published var ratings: [String] = []
+    @Published var facetGenres: [String] = []
+    @Published var facetYears: [String] = []
+    @Published var facetRatings: [String] = []
+
+    var server: EmbyServer
+
+    init(server: EmbyServer) { self.server = server }
+
+    var hasFilter: Bool { !genres.isEmpty || !years.isEmpty || !ratings.isEmpty || unplayed }
+
+    var types: String {
+        switch kind {
+        case "movie": return "Movie"
+        case "series": return "Series"
+        default: return "Movie,Series"
         }
     }
 
-    private func back() {
-        if series != nil { series = nil; eps = [] }
-        else if lib != nil { lib = nil; items = [] }
+    var sesSession: EmbySession {
+        ses ?? EmbySession(base: server.base, token: server.token, userId: server.userId)
     }
 
-    private func load() async {
+    func load() async {
         loading = true; error = nil
         do {
             let s = try await EmbyClient.authenticate(server)
             ses = s
-            // 把登录换到的 token/userId 缓存回配置，下次免登录
             var sv = server
             sv.token = s.token; sv.userId = s.userId
             EmbyStore.shared.update(sv)
+            server = sv
             views = try await EmbyClient.views(s)
             if views.isEmpty { error = "这个账号看不到任何媒体库" }
+            resume = (try? await EmbyClient.resume(s)) ?? []
+            latest = (try? await EmbyClient.latest(s)) ?? []
         } catch {
             self.error = "连接失败：\(error.localizedDescription)"
             LogStore.shared.error("Emby", server.name, self.error ?? "")
@@ -303,43 +513,650 @@ struct EmbyView: View {
         loading = false
     }
 
-    private func loadItems() async {
-        guard let l = lib, let s = ses else { return }
+    func openLibrary(_ l: EmbyItem) async {
+        lib = l; series = nil; eps = []
+        genres = []; years = []; ratings = []; unplayed = false
+        items = []; total = 0
+        let f = try? await EmbyClient.facets(sesSession, parentId: l.id, types: "Movie,Series")
+        facetGenres = f?.genres ?? []
+        facetYears = f?.years ?? []
+        facetRatings = f?.ratings ?? []
+        await reload()
+    }
+
+    func reload() async {
+        guard lib != nil, ses != nil else { return }
         loading = true; error = nil
-        do { items = try await EmbyClient.items(s, parentId: l.id, types: "Movie,Series") }
-        catch { self.error = error.localizedDescription; LogStore.shared.error("Emby", server.name, self.error ?? "") }
+        do {
+            let r = try await EmbyClient.query(sesSession,
+                                               parentId: lib?.id,
+                                               types: types,
+                                               sort: sort,
+                                               ascending: ascending,
+                                               genres: genres,
+                                               years: years,
+                                               ratings: ratings,
+                                               unplayed: unplayed)
+            items = r.items; total = r.total
+        } catch {
+            self.error = error.localizedDescription
+            LogStore.shared.error("Emby", server.name, self.error ?? "")
+        }
         loading = false
     }
 
-    private func search() async {
-        guard let l = lib, let s = ses else { return }
-        loading = true
-        items = (try? await EmbyClient.items(s, parentId: l.id, types: "Movie,Series", search: query)) ?? []
-        loading = false
-    }
-
-    private func open(_ it: EmbyItem) async {
-        if it.type == "Series" {
-            series = it; loading = true
-            if let s = ses { eps = (try? await EmbyClient.episodes(s, seriesId: it.id)) ?? [] }
-            loading = false
-        } else {
-            await play(it)
+    func loadMore() async {
+        guard lib != nil, ses != nil, items.count < total else { return }
+        let r = try? await EmbyClient.query(sesSession, parentId: lib?.id, types: types, sort: sort,
+                                            ascending: ascending, genres: genres, years: years,
+                                            ratings: ratings, unplayed: unplayed, limit: 200, start: items.count)
+        if let r = r {
+            let old = Set(items.map { $0.id })
+            items += r.items.filter { !old.contains($0.id) }
+            total = r.total
         }
     }
 
-    private func play(_ it: EmbyItem) async {
-        guard let s = ses else { return }
+    func searchGlobal(_ q: String) async -> [EmbyItem] {
+        let t = q.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return [] }
+        let r = try? await EmbyClient.query(sesSession, parentId: lib?.id, types: "Movie,Series", search: t)
+        return r?.items ?? []
+    }
+
+    func openSeries(_ it: EmbyItem) async {
+        series = it
+        loading = true
+        eps = (try? await EmbyClient.episodes(sesSession, seriesId: it.id)) ?? []
+        loading = false
+    }
+
+    func back() {
+        if series != nil { series = nil; eps = [] }
+        else if lib != nil { lib = nil; items = [] }
+    }
+
+    func play(_ it: EmbyItem, header: String) {
+        let s = sesSession
+        let seriesName = series?.name
+        Task {
+            // 剧集：把整季都拉下来，选集面板才有东西可选
+            var list: [EmbyItem] = []
+            if it.type == "Episode", let sid = it.seriesId, !sid.isEmpty {
+                if let se = series, se.id == sid, !eps.isEmpty {
+                    list = eps
+                } else {
+                    list = (try? await EmbyClient.episodes(s, seriesId: sid)) ?? []
+                    if list.isEmpty { list = [it] }
+                }
+            } else {
+                list = [it]
+            }
+            let cur = list.firstIndex(where: { $0.id == it.id }) ?? 0
+            await playAt(list: list, index: cur, header: header, seriesName: seriesName)
+        }
+    }
+
+    /// 播某一集，并把整季写进播放会话——播放器里的「选集」面板据此换片
+    private func playAt(list: [EmbyItem], index: Int, header: String, seriesName: String?) async {
+        guard index >= 0, index < list.count else { return }
+        let s = sesSession
+        let it = list[index]
         do {
             let url = try await EmbyClient.playURL(s, itemId: it.id)
-            // Emby 直链常是 mkv/hevc 封装，系统内核常只出声不出画面，统一走 mpv 全格式解码
-            PlayerWindow.shared.play(url: url, title: "\(server.name) · \(it.name)", headers: [:], engine: .mpv)
-            // 弹幕：剧集用「剧名 集名」匹配，电影用片名
-            let dmName = series.map { "\($0.name) \(it.name)" } ?? it.name
+            let start = it.progress * it.runtime
+            let resumeAt = start > 20 ? max(0, start - 3) : 0
+            PlayerWindow.shared.play(url: url, title: "\(header) · \(it.name)", headers: [:], engine: .mpv, startAt: resumeAt)
+            var dmName = it.name
+            if it.type == "Episode" {
+                let se = seriesName ?? it.seriesName
+                if !se.isEmpty { dmName = "\(se) \(it.name)" }
+            }
             PlayerWindow.shared.loadDanmaku(vodName: dmName, episode: it.name)
+            EmbyPlayback.shared.begin(s, itemId: it.id, startAt: resumeAt)
+
+            if list.count > 1 {
+                let playName = seriesName ?? (list.first?.seriesName.isEmpty == false ? list[0].seriesName : it.name)
+                let vod = Vod(id: it.seriesId ?? it.id, name: playName, pic: it.pic,
+                              remarks: "", typeName: "Emby")
+                let mapped = list.map { x in
+                    Episode(name: x.index > 0 ? "第\(x.index)集 \(x.name)" : x.name, url: x.id)
+                }
+                PlaybackSession.shared.start(vod: vod, flag: "Emby", episodes: mapped, index: index)
+                PlaybackSession.shared.switchHandler = { [weak self] i in
+                    guard let self else { return }
+                    Task { await self.playAt(list: list, index: i, header: header, seriesName: seriesName) }
+                }
+            } else {
+                PlaybackSession.shared.clear()
+            }
         } catch {
-            store.statusMessage = "Emby 取播放地址失败：\(error.localizedDescription)"
-            LogStore.shared.error("播放", server.name, "Emby \(it.name): \(error.localizedDescription)")
+            LogStore.shared.error("播放", header, "Emby \(it.name): \(error.localizedDescription)")
         }
+    }
+
+    func togglePlayed(_ it: EmbyItem) {
+        Task {
+            await EmbyClient.markPlayed(sesSession, itemId: it.id, played: !it.played)
+            if let s = series { await openSeries(s) } else { await reload() }
+            resume = (try? await EmbyClient.resume(sesSession)) ?? resume
+        }
+    }
+}
+
+// MARK: - Emby 浏览视图（参照 SenPlayer：继续观看 / 海报墙 / 筛选 / 排序）
+
+struct EmbyView: View {
+    @EnvironmentObject var store: AppStore
+    let server: EmbyServer
+    @StateObject private var vm: EmbyVM
+    @State private var query = ""
+    @State private var results: [EmbyItem] = []
+    @State private var showFilter = false
+    @State private var detail: EmbyItem?
+
+    init(server: EmbyServer) {
+        self.server = server
+        _vm = StateObject(wrappedValue: EmbyVM(server: server))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider()
+            if vm.loading && vm.items.isEmpty && vm.views.isEmpty {
+                Spacer(); ProgressView().frame(maxWidth: .infinity); Spacer()
+            } else if let e = vm.error, vm.views.isEmpty {
+                Spacer()
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
+                    Text(e).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    Button("重试") { Task { await vm.load() } }
+                }.frame(maxWidth: .infinity)
+                Spacer()
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if !query.isEmpty { searchResults }
+                        else if vm.series != nil { seriesBody }
+                        else if vm.lib != nil { libraryBody }
+                        else { homeBody }
+                    }
+                    .padding(18)
+                }
+            }
+        }
+        .task { if vm.views.isEmpty, vm.error == nil { await vm.load() } }
+        .sheet(isPresented: $showFilter) {
+            EmbyFilterSheet(vm: vm) { Task { await vm.reload() } }
+        }
+        .sheet(item: $detail) { it in
+            EmbyDetailSheet(vm: vm, server: server, item: it)
+        }
+    }
+
+    // MARK: 顶栏
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            if vm.lib != nil || vm.series != nil {
+                Button { vm.back() } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(.borderless)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(titleText).font(.title3.bold())
+                if vm.lib != nil, vm.series == nil, vm.total > 0 {
+                    Text("\(vm.total) 部").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if vm.lib != nil && vm.series == nil {
+                Picker("", selection: Binding(get: { vm.kind }, set: { v in
+                    vm.kind = v
+                    Task { await vm.reload() }
+                })) {
+                    Text("全部").tag("all")
+                    Text("电影").tag("movie")
+                    Text("剧集").tag("series")
+                }
+                .pickerStyle(.segmented).frame(width: 190).labelsHidden()
+
+                Menu {
+                    ForEach(EmbySort.allCases) { s in
+                        Button {
+                            if vm.sort == s { vm.ascending.toggle() } else { vm.sort = s; vm.ascending = (s == .sortName) }
+                            Task { await vm.reload() }
+                        } label: {
+                            Label(s.label + (vm.sort == s ? (vm.ascending ? " ↑" : " ↓") : ""), systemImage: s.icon)
+                        }
+                    }
+                } label: {
+                    Label("排序", systemImage: "arrow.up.arrow.down")
+                }
+                .menuStyle(.borderlessButton).frame(width: 84)
+
+                Button {
+                    showFilter = true
+                } label: {
+                    Label(vm.hasFilter ? "筛选·\(vm.genres.count + vm.years.count + vm.ratings.count + (vm.unplayed ? 1 : 0))" : "筛选",
+                          systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .buttonStyle(.borderless)
+            }
+
+            TextField("搜索…", text: $query)
+                .textFieldStyle(.roundedBorder).frame(width: 170)
+                .onSubmit { Task { results = await vm.searchGlobal(query) } }
+            if vm.lib == nil && vm.series == nil {
+                Button { Task { await vm.load() } } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless).help("刷新")
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 12)
+    }
+
+    private var titleText: String {
+        if let s = vm.series { return s.name }
+        if let l = vm.lib { return l.name }
+        return server.name
+    }
+
+    // MARK: 首页：继续观看 + 最近添加 + 媒体库
+
+    @ViewBuilder private var homeBody: some View {
+        if !vm.resume.isEmpty {
+            row(title: "继续观看", items: vm.resume) { it in
+                if it.type == "Series" { Task { await vm.openSeries(it) } }
+                else { vm.play(it, header: server.name) }
+            }
+        }
+        if !vm.latest.isEmpty {
+            row(title: "最近添加", items: vm.latest) { it in
+                if it.type == "Series" { Task { await vm.openSeries(it) } }
+                else if it.type == "Movie" { detail = it }
+                else { vm.play(it, header: server.name) }
+            }
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            Text("媒体库").font(.headline)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 14)], spacing: 14) {
+                ForEach(vm.views) { v in
+                    Button {
+                        Task { await vm.openLibrary(v) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            AsyncImage(url: URL(string: v.pic)) { p in
+                                if let img = p.image { img.resizable().aspectRatio(contentMode: .fill) }
+                                else { Color.gray.opacity(0.15).overlay(Image(systemName: "folder").foregroundStyle(.secondary)) }
+                            }
+                            .frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 10))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(v.name).font(.callout).lineLimit(1)
+                                Text(folderLabel(v)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(10)
+                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func folderLabel(_ v: EmbyItem) -> String {
+        switch v.type {
+        case "CollectionFolder": return "媒体库"
+        case "Folder": return "文件夹"
+        case "UserView": return "视图"
+        default: return v.type
+        }
+    }
+
+    private func row(title: String, items: [EmbyItem], onTap: @escaping (EmbyItem) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.headline)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(items) { it in
+                        EmbyPoster(item: it, width: 132)
+                            .onTapGesture { onTap(it) }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    // MARK: 片库海报墙
+
+    @ViewBuilder private var libraryBody: some View {
+        if vm.items.isEmpty && !vm.loading {
+            VStack(spacing: 8) {
+                Image(systemName: "film").font(.largeTitle).foregroundStyle(.secondary)
+                Text(vm.hasFilter ? "没有符合筛选的片子" : "这个库里还没有片子").foregroundStyle(.secondary)
+                if vm.hasFilter {
+                    Button("清除筛选") {
+                        vm.genres = []; vm.years = []; vm.ratings = []; vm.unplayed = false
+                        Task { await vm.reload() }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 60)
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 14)], spacing: 18) {
+                ForEach(vm.items) { it in
+                    EmbyPoster(item: it, width: 128)
+                        .onTapGesture {
+                            if it.type == "Series" { Task { await vm.openSeries(it) } }
+                            else { vm.play(it, header: server.name) }
+                        }
+                        .contextMenu {
+                            Button(it.played ? "标记为未看" : "标记为已看") { vm.togglePlayed(it) }
+                            if it.type != "Series" { Button("详情") { detail = it } }
+                        }
+                }
+            }
+            if vm.items.count < vm.total {
+                Button("加载更多（\(vm.items.count)/\(vm.total)）") { Task { await vm.loadMore() } }
+                    .frame(maxWidth: .infinity).padding(.vertical, 14)
+            }
+        }
+    }
+
+    // MARK: 剧集
+
+    @ViewBuilder private var seriesBody: some View {
+        if let s = vm.series {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 14) {
+                    AsyncImage(url: URL(string: s.pic)) { p in
+                        if let img = p.image { img.resizable().aspectRatio(contentMode: .fill) }
+                        else { Color.gray.opacity(0.15) }
+                    }
+                    .frame(width: 110, height: 165).clipShape(RoundedRectangle(cornerRadius: 8))
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !s.remark.isEmpty { Text(s.remark).font(.caption).foregroundStyle(.secondary) }
+                        if !s.genres.isEmpty {
+                            Text(s.genres.prefix(3).joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text(s.overview).font(.callout).foregroundStyle(.secondary).lineLimit(6)
+                        Spacer()
+                        HStack {
+                            if let next = vm.eps.first(where: { !$0.played && $0.progress > 0 }) ?? vm.eps.first(where: { !$0.played }) {
+                                Button {
+                                    vm.play(next, header: server.name)
+                                } label: {
+                                    Label(next.progress > 0 ? "继续第 \(next.index) 集" : "播放第一集", systemImage: "play.fill")
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            Button(s.played ? "标记为未看" : "标记为已看") { vm.togglePlayed(s) }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                Divider().padding(.vertical, 4)
+                LazyVStack(spacing: 6) {
+                    ForEach(vm.eps) { ep in
+                        Button { vm.play(ep, header: server.name) } label: {
+                            HStack(spacing: 10) {
+                                AsyncImage(url: URL(string: ep.pic)) { p in
+                                    if let img = p.image { img.resizable().aspectRatio(contentMode: .fill) }
+                                    else { Color.gray.opacity(0.2) }
+                                }
+                                .frame(width: 104, height: 58).clipShape(RoundedRectangle(cornerRadius: 6))
+                                .overlay(alignment: .bottom) {
+                                    if ep.progress > 0 {
+                                        GeometryReader { g in
+                                            Rectangle().fill(Color.accentColor)
+                                                .frame(width: g.size.width * ep.progress, height: 3)
+                                        }.frame(height: 3)
+                                    }
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("第 \(ep.index) 集 · \(ep.name)").font(.callout).lineLimit(1)
+                                    Text(ep.remainText.isEmpty ? ep.runtimeText : ep.remainText)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if ep.played { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                                Image(systemName: "play.circle").foregroundStyle(.secondary)
+                            }
+                            .padding(8)
+                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(ep.played ? "标记为未看" : "标记为已看") { vm.togglePlayed(ep) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: 搜索结果
+
+    @ViewBuilder private var searchResults: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("搜索「\(query)」· \(results.count) 条").font(.headline)
+            if results.isEmpty {
+                Text("没有找到").foregroundStyle(.secondary).padding(.vertical, 40)
+                    .frame(maxWidth: .infinity)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 14)], spacing: 18) {
+                    ForEach(results) { it in
+                        EmbyPoster(item: it, width: 128)
+                            .onTapGesture {
+                                if it.type == "Series" { Task { await vm.openSeries(it) } }
+                                else { vm.play(it, header: server.name) }
+                            }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 海报卡（带进度条 / 已看角标 / 悬停放大）
+
+struct EmbyPoster: View {
+    let item: EmbyItem
+    var width: CGFloat = 132
+    @State private var hover = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ZStack(alignment: .bottom) {
+                AsyncImage(url: URL(string: item.pic)) { p in
+                    if let img = p.image {
+                        img.resizable().aspectRatio(contentMode: .fill)
+                    } else {
+                        Rectangle().fill(Color.gray.opacity(0.15))
+                            .overlay(Image(systemName: "film").foregroundStyle(.secondary))
+                    }
+                }
+                .frame(width: width, height: width * 1.45)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(hover ? 0.35 : 0), lineWidth: 1))
+                .shadow(color: .black.opacity(hover ? 0.35 : 0), radius: 8, y: 4)
+                .scaleEffect(hover ? 1.03 : 1)
+
+                if item.progress > 0 {
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Rectangle().fill(.black.opacity(0.5))
+                            Rectangle().fill(Color.accentColor).frame(width: g.size.width * item.progress)
+                        }
+                    }
+                    .frame(height: 3)
+                    .padding(.horizontal, 6).padding(.bottom, 5)
+                }
+
+                HStack {
+                    Spacer()
+                    if item.played {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption).foregroundStyle(.green)
+                            .padding(4).background(.black.opacity(0.55), in: Circle()).padding(5)
+                    } else if item.rating > 0 {
+                        Text(String(format: "%.1f", item.rating))
+                            .font(.caption2.bold()).foregroundStyle(.yellow)
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 4)).padding(5)
+                    }
+                }
+            }
+            Text(item.type == "Episode" && !item.seriesName.isEmpty ? item.seriesName : item.name)
+                .font(.caption).lineLimit(1)
+            HStack(spacing: 4) {
+                if item.type == "Episode" {
+                    Text("第 \(item.index) 集")
+                }
+                Text(item.remainText.isEmpty ? (item.type == "Episode" ? "" : item.remark) : item.remainText)
+                if item.type != "Episode", item.remainText.isEmpty, !item.year.isEmpty, item.remark != item.year {
+                    Text("· \(item.year)")
+                }
+            }
+            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .frame(width: width, alignment: .leading)
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.15), value: hover)
+    }
+}
+
+// MARK: - 筛选面板
+
+struct EmbyFilterSheet: View {
+    @ObservedObject var vm: EmbyVM
+    var onApply: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("筛选").font(.headline)
+                Spacer()
+                Button("清除") {
+                    vm.genres = []; vm.years = []; vm.ratings = []; vm.unplayed = false
+                }.buttonStyle(.borderless)
+            }
+            .padding(14)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Toggle("只看未看", isOn: $vm.unplayed).toggleStyle(.switch)
+                    if !vm.facetGenres.isEmpty { group("类型", values: vm.facetGenres, selected: $vm.genres) }
+                    if !vm.facetYears.isEmpty { group("年份", values: vm.facetYears, selected: $vm.years) }
+                    if !vm.facetRatings.isEmpty { group("分级", values: vm.facetRatings, selected: $vm.ratings) }
+                }
+                .padding(14)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("应用") { dismiss(); onApply() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(12)
+        }
+        .frame(width: 420, height: 460)
+    }
+
+    private func group(_ title: String, values: [String], selected: Binding<[String]>) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.subheadline.bold())
+            FlowChips(values: values, selected: selected)
+        }
+    }
+}
+
+/// 简单的自动换行标签组
+struct FlowChips: View {
+    let values: [String]
+    @Binding var selected: [String]
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 66), spacing: 8)], alignment: .leading, spacing: 8) {
+            ForEach(values, id: \.self) { v in
+                let on = selected.contains(v)
+                Button {
+                    if on { selected.removeAll { $0 == v } } else { selected.append(v) }
+                } label: {
+                    Text(v).font(.caption)
+                        .padding(.horizontal, 9).padding(.vertical, 5)
+                        .background(on ? Color.accentColor.opacity(0.85) : Color(nsColor: .controlBackgroundColor))
+                        .foregroundStyle(on ? .white : .primary)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+// MARK: - 单片详情
+
+struct EmbyDetailSheet: View {
+    @ObservedObject var vm: EmbyVM
+    let server: EmbyServer
+    let item: EmbyItem
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 16) {
+                AsyncImage(url: URL(string: item.pic)) { p in
+                    if let img = p.image { img.resizable().aspectRatio(contentMode: .fill) }
+                    else { Color.gray.opacity(0.15) }
+                }
+                .frame(width: 150, height: 218).clipShape(RoundedRectangle(cornerRadius: 8))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(item.name).font(.title2.bold())
+                    HStack(spacing: 8) {
+                        if !item.year.isEmpty { Text(item.year) }
+                        if item.rating > 0 { Label(String(format: "%.1f", item.rating), systemImage: "star.fill") }
+                        if !item.runtimeText.isEmpty { Text(item.runtimeText) }
+                        if !item.remark.isEmpty { Text(item.remark) }
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    if !item.genres.isEmpty {
+                        Text(item.genres.prefix(4).joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    ScrollView {
+                        Text(item.overview.isEmpty ? "暂无简介" : item.overview)
+                            .font(.callout).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 110)
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Button {
+                            dismiss()
+                            vm.play(item, header: server.name)
+                        } label: {
+                            Label(item.progress > 0 ? "从 \(Int(item.progress * 100))% 继续" : "播放", systemImage: "play.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button(item.played ? "标记为未看" : "标记为已看") {
+                            vm.togglePlayed(item); dismiss()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+            .padding(18)
+            Spacer(minLength: 0)
+        }
+        .frame(width: 560, height: 320)
     }
 }

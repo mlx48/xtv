@@ -13,6 +13,12 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/xtv "$APP/Contents/MacOS/xtv"
 cp scripts/Info.plist "$APP/Contents/Info.plist"
+# 应用图标
+if [ -f packaging/icon/AppIcon.icns ]; then
+  cp packaging/icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+else
+  bash scripts/make_icon.sh >/dev/null 2>&1 && cp packaging/icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns" || echo "⚠️ 图标缺失，跳过"
+fi
 
 # 1. 解析引擎（含 Guard 预解包）：有 JDK 就重编，没有就用仓库里现成的 xtvd.jar
 JDK_BIN="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}/bin"
@@ -109,10 +115,18 @@ fi
 codesign --force -s - "$APP" 2>/dev/null || true
 codesign --verify "$APP" 2>/dev/null && echo "✅ 签名校验通过" || echo "⚠️ 签名校验未通过（可能打不开）"
 
-# 5. 打包
+# 5. 打包：DMG（分发主用）+ zip（备用）
+VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo 0.0.1)"
 cd "$ROOT/build"
-rm -f xtv.zip
-ditto -c -k --sequesterRsrc --keepParent xtv.app xtv.zip
+rm -rf dmg-stage xtv-mac-*.dmg xtv-mac-*.zip
+mkdir -p dmg-stage
+cp -R xtv.app "dmg-stage/xtv-mac.app"
+ln -s /Applications dmg-stage/Applications
+# 必须重签：改名后包内路径变了，旧签名会让 arm64 直接 SIGKILL
+codesign --force -s - "dmg-stage/xtv-mac.app" 2>/dev/null || true
+hdiutil create -volname "xtv-mac" -srcfolder dmg-stage -ov -format UDZO \
+  "xtv-mac-$VER.dmg" >/dev/null
+rm -rf dmg-stage
 
 echo "✅ app: $APP"
-echo "✅ zip: $ROOT/build/xtv.zip  ($(du -sh "$ROOT/build/xtv.zip" | cut -f1))"
+echo "✅ dmg: $ROOT/build/xtv-mac-$VER.dmg  ($(du -sh "$ROOT/build/xtv-mac-$VER.dmg" | cut -f1))"

@@ -126,6 +126,7 @@ struct SettingsView: View {
     @State private var embyPass = ""
     @State private var embyTesting = false
     @State private var embyMsg = ""
+    @State private var embyEditing: UUID?      // 正在编辑哪一台，nil 表示新增
     @State private var onlyErrors = false
     @State private var danmakuPath = UserDefaults.standard.string(forKey: SettingsKey.danmaku) ?? ""
     @State private var danmakuAPI = UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? ""
@@ -204,7 +205,7 @@ struct SettingsView: View {
                 } else {
                     ForEach(Array(store.sourceURLs.enumerated()), id: \.element) { i, url in
                         if i > 0 { SDivider() }
-                        SRow(shortName(url), subtitle: "\(siteCount(url)) 个站点") {
+                        SRow(shortName(url), subtitle: "\(siteCount(url)) 个站点 · \(store.sourceKinds[url] ?? "待识别")") {
                             HStack(spacing: 8) {
                                 Button {
                                     Task { await store.addSource(url: url) }
@@ -521,7 +522,14 @@ struct SettingsView: View {
                                     store.select(emby: s); dismiss()
                                 } label: { Image(systemName: "play.circle") }
                                     .buttonStyle(.borderless).help("打开浏览")
-                                Button(role: .destructive) { emby.remove(s) } label: { Image(systemName: "trash") }
+                                Button {
+                                    fillEmbyForm(from: s)
+                                } label: { Image(systemName: "pencil") }
+                                    .buttonStyle(.borderless).help("编辑这台服务器")
+                                Button(role: .destructive) {
+                                    if embyEditing == s.id { embyEditing = nil; clearEmbyForm() }
+                                    emby.remove(s)
+                                } label: { Image(systemName: "trash") }
                                     .buttonStyle(.borderless).help("移除")
                             }
                         }
@@ -529,7 +537,7 @@ struct SettingsView: View {
                 }
             }
 
-            SGroup("添加服务器") {
+            SGroup(embyEditing == nil ? "添加服务器" : "编辑服务器") {
                 VStack(spacing: 8) {
                     TextField("名称（如 家里 Emby）", text: $embyName).textFieldStyle(.roundedBorder)
                     HStack(spacing: 8) {
@@ -542,9 +550,15 @@ struct SettingsView: View {
                         SecureField("密码", text: $embyPass).textFieldStyle(.roundedBorder)
                     }
                     HStack {
-                        Button(embyTesting ? "测试中…" : "测试并添加") { Task { await addEmby() } }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(embyTesting || embyHost.isEmpty)
+                        Button(embyTesting ? "测试中…" : (embyEditing == nil ? "测试并添加" : "保存修改")) {
+                            Task { await addEmby() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(embyTesting || embyHost.isEmpty)
+                        if embyEditing != nil {
+                            Button("取消") { embyEditing = nil; clearEmbyForm(); embyMsg = "" }
+                                .buttonStyle(.borderless)
+                        }
                         if !embyMsg.isEmpty {
                             Text(embyMsg).font(.caption)
                                 .foregroundStyle(embyMsg.hasPrefix("✓") ? Color.green : Color.orange)
@@ -556,6 +570,27 @@ struct SettingsView: View {
         }
     }
 
+    /// 把某台服务器回填进表单，改成编辑态
+    private func fillEmbyForm(from s: EmbyServer) {
+        embyEditing = s.id
+        embyName = s.name
+        embyHTTPS = s.url.lowercased().hasPrefix("https://")
+        if let u = URL(string: s.url) {
+            embyHost = u.host ?? s.url
+            embyPort = u.port.map(String.init) ?? ""
+        } else {
+            embyHost = s.url
+            embyPort = ""
+        }
+        embyUser = s.username
+        embyPass = s.password
+        embyMsg = ""
+    }
+
+    private func clearEmbyForm() {
+        embyName = ""; embyHost = ""; embyPort = ""; embyUser = ""; embyPass = ""; embyHTTPS = false
+    }
+
     private func addEmby() async {
         embyTesting = true; embyMsg = ""
         let host = embyHost.trimmingCharacters(in: .whitespaces)
@@ -565,14 +600,25 @@ struct SettingsView: View {
         var s = EmbyServer(name: embyName.isEmpty ? host : embyName, url: url,
                            username: embyUser.trimmingCharacters(in: .whitespaces),
                            password: embyPass)
+        let editing = embyEditing
+        if let eid = editing, let old = emby.servers.first(where: { $0.id == eid }) {
+            s.id = old.id
+            s.apiKey = old.apiKey
+        }
         do {
             let ses = try await EmbyClient.authenticate(s)
             s.token = ses.token
             s.userId = ses.userId
-            emby.add(s)
-            embyMsg = "✓ 连接成功"
-            embyName = ""; embyHost = ""; embyPort = ""; embyUser = ""; embyPass = ""; embyHTTPS = false
-            LogStore.shared.info("Emby", s.name, "已连接")
+            if editing != nil {
+                emby.update(s)
+                embyMsg = "✓ 已保存修改"
+                embyEditing = nil
+            } else {
+                emby.add(s)
+                embyMsg = "✓ 连接成功"
+            }
+            clearEmbyForm()
+            LogStore.shared.info("Emby", s.name, editing == nil ? "已连接" : "已更新")
         } catch {
             embyMsg = "连接失败：\(error.localizedDescription)"
             LogStore.shared.error("Emby", s.name, embyMsg)

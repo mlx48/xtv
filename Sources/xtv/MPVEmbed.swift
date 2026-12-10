@@ -329,8 +329,31 @@ final class MPVGLView: NSOpenGLView {
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { true }
 
+    // MARK: 鼠标移动：晃一下就把顶部胶囊条叫出来
+    private var moveTracker: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = moveTracker { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: bounds,
+                               options: [.mouseMoved, .mouseEnteredAndExited,
+                                         .activeInKeyWindow, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(t)
+        moveTracker = t
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        PlayerWindow.shared.wakeOverlay()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        PlayerWindow.shared.wakeOverlay()
+    }
+
     // MARK: 鼠标：单击抢回键盘焦点，双击切全屏
     override func mouseDown(with event: NSEvent) {
+        PlayerWindow.shared.wakeOverlay()
         window?.makeFirstResponder(self)
         if event.clickCount == 2 {
             window?.toggleFullScreen(nil)

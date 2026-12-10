@@ -218,7 +218,7 @@ struct EpisodeListView: View {
     private func row(index: Int, ep: Episode) -> some View {
         let current = index == session.currentIndex
         return Button {
-            session.onSwitch?(index)
+            session.switchTo(index)
         } label: {
             HStack(spacing: 9) {
                 ZStack {
@@ -444,12 +444,24 @@ final class EpisodePanel {
     func relayout() { box.relayout() }
 }
 
+/// 深色磨砂底：播放器上的浮层统一用它，避免浅色模式下惨白一片
+struct DarkPanelBackground: View {
+    var radius: CGFloat = 14
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous).fill(.ultraThinMaterial)
+            RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Color.black.opacity(0.62))
+        }
+    }
+}
+
 /// 浮层外观：圆角、毛玻璃、和播放器融为一体
 struct DanmakuOverlayRoot: View {
     var onClose: () -> Void
     var body: some View {
         DanmakuSettingsView(onClose: onClose)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .environment(\.colorScheme, .dark)
+            .background(DarkPanelBackground())
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -461,7 +473,8 @@ struct EpisodeOverlayRoot: View {
     var onClose: () -> Void
     var body: some View {
         EpisodeListView(onClose: onClose)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .environment(\.colorScheme, .dark)
+            .background(DarkPanelBackground())
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -545,7 +558,13 @@ struct PlaybackPillBar: View {
             }
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: Capsule())
+            .environment(\.colorScheme, .dark)
+            .background {
+                ZStack {
+                    Capsule().fill(.ultraThinMaterial)
+                    Capsule().fill(Color.black.opacity(0.55))
+                }
+            }
             .overlay(Capsule().strokeBorder(Color.white.opacity(hover.wrappedValue ? 0.35 : 0.15), lineWidth: 1))
         }
         .buttonStyle(.plain)

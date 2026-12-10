@@ -22,7 +22,7 @@ macOS 上的原生 TVBox 播放器。导入 TVBox 配置 json，侧栏选站点�
 | mpv 内核（MKV / AVI / RMVB / FLV / 全格式，自带解码器与字幕渲染） | ✅ |
 | 调用第三方播放器（VLC / IINA / Infuse / Movist / QuickTime） | ✅ |
 | 网盘登录（夸克 / UC / 115 / 百度），扫码后自动提取 Cookie | ✅ |
-| 原生 Emby 客户端（用户名 / 密码 / 端口 / HTTPS，浏览、搜索、选集、播放） | ✅ |
+| 原生 Emby 客户端（登录、海报墙、继续观看、筛选排序、选集、断点续播、进度回传） | ✅ |
 | 聚合搜索（全站并行 + 同名合并 + 源健康度） | ✅ |
 | 观看历史、断点续播、自动连播 | ✅ |
 | 播放信息面板（码率 / 音轨切换 / 字幕切换 / 下载速度 / 杜比视界点亮） | ✅ |
@@ -51,12 +51,22 @@ macOS 上的原生 TVBox 播放器。导入 TVBox 配置 json，侧栏选站点�
 
 ## Emby 客户端
 
-侧栏「Emby」下新增服务器，填服务器地址（可带端口与 http/https）、用户名、密码即可登录，浏览媒体库（电影 / 剧集 / 动漫等分类）、搜索、选集、播放。
+侧栏「Emby」下新增服务器，填服务器地址（可带端口与 http/https）、用户名、密码即可登录。交互参照 SenPlayer：
 
-- 登录走 Emby 的 `AuthenticateByName`，拿到 token 后统一用 `X-Emby-Token` 头请求。
+- **首页**：「继续观看」横排（带进度条与剩余时长）+「最近添加」横排 + 媒体库宫格。
+- **海报墙**：自适应网格，悬停放大，卡片带进度条、已看角标、评分角标。
+- **筛选**：只看未看、类型（题材）、年份、分级，多选组合。
+- **排序**：最近添加、最近观看、名称、年份、评分、随机，点击当前项可切升降序。
+- **剧集页**：简介 + 「继续第 N 集」+ 标记已看 + 单集列表（每集进度条）。
+- **播放记录**：播放开始 / 每 10 秒 / 关闭窗口时向 Emby 回传 `Sessions/Playing*`，下次从上次位置续播。
+
+实现要点：
+
+- 登录走 `AuthenticateByName`，拿到 token 后统一用 `X-Emby-Token` 头请求。
 - 播放地址优先取直链 `DirectStreamUrl`，其次 `TranscodingUrl`，兜底 `?static=true`。
 - **Emby 播放强制走 mpv 内核**：Emby 大量片源是 HEVC / 杜比视界（DV Profile），系统 AVFoundation 解不动会出现"只有声音没画面"，mpv 自带解码器可正常渲染。
 - 海报等图片统一走 `?api_key=<token>` 鉴权。
+- 兼容性：部分第三方 Emby 服务端没有 `/Items/Filters` 接口，筛选项自动退回 `/Genres` 与 `/Years`。
 
 ## 播放信息面板
 
@@ -114,7 +124,7 @@ xtv.app/Contents/
 ## 构建
 
 ```bash
-./scripts/make_app.sh        # 产出 build/xtv.app 与 build/xtv.zip
+./scripts/make_app.sh        # 产出 build/xtv.app 与 build/xtv-mac-<版本>.dmg
 ```
 
 依赖：CommandLineTools（`SDKROOT` 指向 MacOSX26.sdk）、`openjdk@17`（构建期 jlink 与编译解析引擎）、`mpv`（构建期收集内核）。
@@ -223,7 +233,9 @@ brew install xcodegen && cd ios && ./build.sh ipa
 
 **不内置任何源**：点播站点、直播源、弹幕接口一律由用户自己添加，程序里没有预置的公共实例，也没有「一键推荐源」。
 
-从 **v0.0.1** 起，每个版本单独打 tag + GitHub Release 并附安装包 `xtv.zip`，**历史版本全部保留**，只做增量更新，不覆盖旧版本。
+从 **v0.0.1** 起，每个版本单独打 tag + GitHub Release 并附安装包，**历史版本全部保留**，只做增量更新，不覆盖旧版本。
+
+macOS 包从 0.0.2 起统一命名为 `xtv-mac-<版本>.dmg`（镜像内含 `xtv-mac.app` 与 Applications 快捷方式），`scripts/make_app.sh` 直接产出。
 
 ## 免责声明
 

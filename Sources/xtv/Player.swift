@@ -535,10 +535,40 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
     private var embedHost: NSView?
     /// 播放窗口内的 SwiftUI 浮层（弹幕设置 / 选集 / 信息）；为 nil 表示当前走旧的外部 mpv + 跟随面板
     private(set) var embedOverlay: EmbedOverlayController?
+
+    /// 鼠标晃动/点击画面 → 露出顶部胶囊条和底部控制条，静置几秒自动收起（沉浸观影）
+    @MainActor func wakeOverlay() {
+        controlsHost?.isHidden = false
+        embedOverlay?.wake()
+        scheduleChromeHide()
+    }
+
+    @MainActor private func scheduleChromeHide() {
+        chromeHideTask?.cancel()
+        chromeHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            // 鼠标还压在底部控制条上就先别收，免得按钮跟人躲猫猫
+            if self.mouseOverControls() { self.scheduleChromeHide(); return }
+            // 暂停时保留控制条，方便继续播放
+            if self.controlsModel.paused { self.scheduleChromeHide(); return }
+            self.controlsHost?.isHidden = true
+            self.embedOverlay?.hideIfIdle()
+        }
+    }
+
+    @MainActor private func mouseOverControls() -> Bool {
+        guard let w = window else { return false }
+        let p = w.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let inside = w.contentView?.bounds.contains(p) ?? false
+        return inside && p.y < 56
+    }
     /// 窗口内底部控制条（进度 / 播放暂停 / 画面比例 / 全屏）
     private var controlsHost: NSHostingView<PlayerControlsBar>?
     private let controlsModel = PlayerControlsModel()
     private var controlsTimer: Timer?
+    private var chromeHideTask: Task<Void, Never>?
+    private var mouseMonitor: Any?
     /// 画面上拖动的弹幕区域框
     private var areaEditor: DanmakuAreaEditor?
     private var areaRefreshTask: Task<Void, Never>?
@@ -655,12 +685,27 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         return t.contains("VO: [") || t.contains("AO: [")
     }
 
+    /// 播放窗口是否还开着（Emby 上报进度判断用）
+    var isOpen: Bool {
+        guard let w = window, !userClosed else { return false }
+        return w.isVisible
+    }
+
+    /// 当前播放进度（秒）：内嵌 mpv / 独立 mpv / 系统内核三套都覆盖
+    func positionSeconds() -> Double {
+        if MPVEmbedEngine.shared.isActive { return MPVEmbedEngine.shared.pos }
+        if activeEngine == .system, let t = player?.currentTime().seconds, t.isFinite, t > 0 { return t }
+        return MPVEngine.shared.pos
+    }
+
     func play(url: String, title: String, headers: [String: String], engine: PlayerEngine? = nil, startAt: Double = 0) {
         // NSWindow / AVPlayer 必须在主线程创建，否则 AppKit 直接抛异常崩溃
         if !Thread.isMainThread {
             DispatchQueue.main.sync { self.play(url: url, title: title, headers: headers, engine: engine, startAt: startAt) }
             return
         }
+        // 换片了：先把上一条 Emby 进度结算掉（Emby 播放器随后会重新 begin）
+        EmbyPlayback.shared.end()
         currentStartAt = startAt
         guard let u = URL(string: url.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
         currentURL = url
@@ -808,8 +853,8 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
             // 关键：mpv 是独立进程，必须把本 app 重新激活，否则它的窗口会藏在别的窗口后面
             NSApp.activate(ignoringOtherApps: true)
             watchMPVWindow()
-            // mpv 窗口是独立进程窗口，标题栏按钮点不到，用悬浮信息面板承载音轨/字幕/码率/弹幕
-            PlaybackInfoPanel.shared.show()
+            // 信息面板不再自动弹出，需要时点右上角「信息」
+            PlaybackInfoPanel.shared.hide()
             // 画面右上角留一个「弹幕」小入口，面板收起来也点得到
             PlaybackOverlayBar.shared.show()
             DanmakuPanel.shared.relayout()
@@ -984,6 +1029,15 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         hv.autoresizingMask = [.width, .maxYMargin]
         controlsHost = hv
         startControlsTimer()
+        // 鼠标在窗口里一有动作就把控制条叫回来
+        if mouseMonitor == nil {
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] e in
+                guard let self, e.window === self.window else { return e }
+                self.wakeOverlay()
+                return e
+            }
+        }
+        wakeOverlay()
     }
 
     private func startControlsTimer() {
@@ -996,6 +1050,11 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
             self.controlsModel.paused = (e.getString("pause") ?? "no") == "yes"
             self.controlsModel.danmakuOn = !Self.danmakuHidden
         }
+    }
+
+    @MainActor private func stopMouseMonitor() {
+        if let m = mouseMonitor { NSEvent.removeMonitor(m); mouseMonitor = nil }
+        chromeHideTask?.cancel(); chromeHideTask = nil
     }
 
     private func stopControlsTimer() {
@@ -1455,6 +1514,7 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         // 不靠 deinit，也不跨窗口复用（Monica 复核：deinit 里做 GL 清理时机不可靠）
         if MPVEmbedEngine.shared.isActive {
             stopControlsTimer()
+            stopMouseMonitor()
             MPVEmbedEngine.shared.shutdown()
             embedView = nil
             embedOverlay = nil

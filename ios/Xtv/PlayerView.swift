@@ -13,7 +13,8 @@ struct PlayerView: View {
     @ObservedObject var store = Store.shared
     @StateObject private var model = PlayerModel()
 
-    @State private var showControls = true
+    @State private var showControls = false   // 移动端：先干净看片，点一下才出控制条
+    @State private var hideTask: Task<Void, Never>?
     @State private var showSettings = false
     @State private var dmItems: [DmItem] = []
     @State private var dmError: String?
@@ -45,6 +46,7 @@ struct PlayerView: View {
                     TapGesture(count: 2).onEnded { model.togglePlay() }
                         .exclusively(before: TapGesture().onEnded {
                             withAnimation(.easeOut(duration: 0.2)) { showControls.toggle() }
+                            if showControls { scheduleAutoHide() }
                         })
                 )
                 .gesture(
@@ -66,6 +68,16 @@ struct PlayerView: View {
         .sheet(isPresented: $showSettings) { settingsSheet }
         .sheet(isPresented: $showEps) { episodesSheet }
         .onDisappear { model.pause() }
+    }
+
+    /// 控制条露出来后 3 秒自动收，别一直挡画面
+    private func scheduleAutoHide() {
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { withAnimation(.easeOut(duration: 0.2)) { showControls = false } }
+        }
     }
 
     // MARK: 控制条

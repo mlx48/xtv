@@ -10,15 +10,23 @@ struct PlaybackInfoView: View {
     var onClose: (() -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("播放信息").font(.headline)
+                Image(systemName: "info.circle").font(.caption)
+                Text("播放信息").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                if let onClose {
-                    Button { onClose() } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                Button { onClose?() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.55))
                 }
+                .buttonStyle(.plain)
+                .help("关闭（点画面或按 Esc 也会收起）")
             }
+            .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 8)
+
+            ScrollView(showsIndicators: false) {
+        VStack(alignment: .leading, spacing: 9) {
 
             Group {
                 row("视频码率", info.videoBitrate > 0 ? "\(Int(info.videoBitrate / 1000)) kbps" : "—")
@@ -102,9 +110,16 @@ struct PlaybackInfoView: View {
             .buttonStyle(.plain).font(.callout)
             .help("自定义弹幕 API 已在「设置 → 配置源」配置，播放时自动匹配")
         }
-        .padding(14)
+        .padding(.horizontal, 14).padding(.bottom, 14)
+            }
+        }
         .frame(width: 300)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.96))
+        .foregroundStyle(.white)
+        .background(Color.black.opacity(0.72))
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
         .onAppear { startRefresh() }
         .onDisappear { timer?.invalidate(); timer = nil }
     }
@@ -143,45 +158,75 @@ struct PlaybackInfoView: View {
     }
 }
 
-// MARK: - 信息面板窗口（悬浮在播放窗口旁）
+// MARK: - 信息面板窗口（贴播放窗口右侧，可关闭、会自己收起）
+
+final class InfoPanelWindow: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
 
 final class PlaybackInfoPanel {
     static let shared = PlaybackInfoPanel()
-    private var panel: NSPanel?
+    private var panel: InfoPanelWindow?
+    private var hideTimer: Timer?
+    private let size = NSSize(width: 300, height: 560)
+
+    var isVisible: Bool { panel?.isVisible ?? false }
 
     func toggle() {
-        if let p = panel, p.isVisible {
-            p.orderOut(nil)
-        } else {
-            show()
-        }
+        if isVisible { hide() } else { show() }
     }
 
     func show() {
-        let panelSize = NSSize(width: 320, height: 560)
         if panel == nil {
-            let hosting = NSHostingController(rootView: PlaybackInfoView())
-            hosting.view.frame = NSRect(origin: .zero, size: panelSize)
-            let p = NSPanel(contentRect: NSRect(origin: .zero, size: panelSize),
-                            styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
-            p.contentViewController = hosting
-            p.title = "播放信息"
-            p.isFloatingPanel = true
-            p.level = .statusBar
+            let host = NSHostingController(rootView: PlaybackInfoView { [weak self] in self?.hide() })
+            host.view.frame = NSRect(origin: .zero, size: size)
+            let p = InfoPanelWindow(contentRect: NSRect(origin: .zero, size: size),
+                                    styleMask: [.borderless, .nonactivatingPanel],
+                                    backing: .buffered, defer: false)
+            p.contentViewController = host
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.level = .floating
+            p.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
             p.hidesOnDeactivate = false
             p.isReleasedWhenClosed = false
+            p.isMovableByWindowBackground = true
             panel = p
         }
-        // 停靠屏幕右侧，避免挡住 mpv 画面中央；用固定尺寸，不能依赖 panel.frame（首次为 0）
-        if let screen = NSScreen.main ?? panel?.screen {
-            let vf = screen.visibleFrame
-            let x = vf.maxX - panelSize.width - 20
-            let y = vf.midY - panelSize.height / 2
-            panel?.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: panelSize), display: true)
-        }
+        place()
         panel?.orderFrontRegardless()
+        // 20 秒没操作自己收起，避免一直挡画面
+        hideTimer?.invalidate()
+        hideTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            if NSEvent.mouseLocation != .zero,
+               let f = self.panel?.frame, f.contains(NSEvent.mouseLocation) { return }
+            self.hide()
+        }
     }
 
-    func hide() { panel?.orderOut(nil) }
+    func hide() {
+        hideTimer?.invalidate(); hideTimer = nil
+        panel?.orderOut(nil)
+    }
+
+    /// 贴播放窗口右侧；没有播放窗口就贴主屏右侧，并保证整块都在屏幕内
+    private func place() {
+        guard let p = panel else { return }
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        guard let vf = (screen ?? NSScreen.screens.first)?.visibleFrame else { return }
+        var x = vf.maxX - size.width - 16
+        var y = vf.midY - size.height / 2
+        if let r = PlayerOverlayPanel.mpvWindowRect() {
+            x = r.maxX - size.width - 12
+            y = r.maxY - size.height - 12
+        }
+        x = min(max(x, vf.minX + 8), vf.maxX - size.width - 8)
+        y = min(max(y, vf.minY + 8), vf.maxY - size.height - 8)
+        p.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+    }
+
+    func hideIfNotInUse() { hide() }
 }

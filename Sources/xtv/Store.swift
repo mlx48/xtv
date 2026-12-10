@@ -8,6 +8,10 @@ final class AppStore: ObservableObject {
     @Published var sourceURLs: [String] = [] {
         didSet { UserDefaults.standard.set(sourceURLs, forKey: "xtv.sources") }
     }
+    /// 每个配置源是什么形态（JSON / JS），显示在设置页，方便判断兼容性
+    @Published var sourceKinds: [String: String] = UserDefaults.standard.dictionary(forKey: "xtv.sourceKinds") as? [String: String] ?? [:] {
+        didSet { UserDefaults.standard.set(sourceKinds, forKey: "xtv.sourceKinds") }
+    }
     @Published var selectedSite: Site?
     @Published var selectedEmby: EmbyServer?
     @Published var selectedLiveSource: LiveSource?
@@ -80,8 +84,25 @@ final class AppStore: ObservableObject {
         busy = true
         defer { busy = false }
         do {
-            let data = try await Net.get(trimmed)
-            let cfg = try TVConfig.parse(data: data, sourceURL: trimmed)
+            // JSON 配置与 JS 接口共存：`.js.md5` 先还原成真地址，再按内容判定形态
+            let target = JSConfigLoader.resolve(trimmed)
+            let data = try await Net.get(target)
+            let text = String(data: data, encoding: .utf8) ?? ""
+            let kind = JSConfigLoader.kind(ofURL: target, body: text)
+            var cfg: TVConfig
+            switch kind {
+            case .json:
+                cfg = try TVConfig.parse(data: data, sourceURL: trimmed)
+            case .js:
+                if JSConfigLoader.isHostSpecific(text) {
+                    throw NSError(domain: "xtv", code: 23, userInfo: [NSLocalizedDescriptionKey:
+                        "这是给 HawkPlayer / FantaPlayer 那类宿主定制的 JS 接口（脚本里调 Dart 桥），桌面上跑不了；同一个站换 JSON 配置就能用"])
+                }
+                cfg = try JSConfigLoader.config(fromJS: text, sourceURL: trimmed)
+            case .hostSpecific:
+                throw NSError(domain: "xtv", code: 24, userInfo: [NSLocalizedDescriptionKey: "这个接口需要专用宿主程序"])
+            }
+            sourceKinds[trimmed] = kind.label
             configs.removeAll { $0.sourceURL == trimmed }
             configs.append(cfg)
             if !sourceURLs.contains(trimmed) { sourceURLs.append(trimmed) }
