@@ -1,6 +1,7 @@
 import AppKit
 import AVKit
 import AVFoundation
+import SwiftUI
 
 // MARK: - 播放内核选择
 
@@ -534,6 +535,10 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
     private var embedHost: NSView?
     /// 播放窗口内的 SwiftUI 浮层（弹幕设置 / 选集 / 信息）；为 nil 表示当前走旧的外部 mpv + 跟随面板
     private(set) var embedOverlay: EmbedOverlayController?
+    /// 窗口内底部控制条（进度 / 播放暂停 / 画面比例 / 全屏）
+    private var controlsHost: NSHostingView<PlayerControlsBar>?
+    private let controlsModel = PlayerControlsModel()
+    private var controlsTimer: Timer?
     var isEmbedded: Bool { MPVEmbedEngine.shared.isActive }
 
     var hasDanmakuData: Bool { !danmakuXML.isEmpty }
@@ -827,6 +832,10 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
             MPVEmbedEngine.shared.setProperty("sub-delay", String(st.delay))
             MPVEmbedEngine.shared.setProperty("sub-visibility",
                                              self?.currentHidden ?? false ? "no" : "yes")
+            // 起播前拿不到真实画面比例，这里补一次：比例变了就按真实画面重排弹幕
+            if let self, abs(self.currentVideoAspect() - self.danmakuAspectUsed) > 0.02 {
+                self.refreshDanmakuStyle()
+            }
         }
         MPVEmbedEngine.shared.onPlaybackEnded = { [weak self] _ in
             self?.embedOverlay?.hide()
@@ -869,6 +878,11 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         w.contentView = host
         // 浮层只覆盖自己那块矩形，不铺满画面（Monica：铺满会吞掉播放器鼠标事件）
         embedOverlay = EmbedOverlayController(container: host)
+        embedOverlay?.state.onDismiss = { [weak self] in
+            guard let self, let v = self.embedView else { return }
+            self.window?.makeFirstResponder(v)
+        }
+        installControls(in: host)
         embedView = gl
         embedHost = host
         window = w
@@ -880,6 +894,97 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         if let v = embedView { return v }
         _ = embedWindow()
         return embedView!
+    }
+
+    // MARK: 窗口内控制条（普通播放器该有的东西）
+
+    @MainActor
+    private func installControls(in host: NSView) {
+        controlsModel.paused = false
+        controlsModel.danmakuOn = !Self.danmakuHidden
+        let bar = PlayerControlsBar(
+            model: controlsModel,
+            onSeek: { [weak self] t in self?.seekTo(t) },
+            onPlayPause: { [weak self] in self?.togglePlayPause() },
+            onSkip: { [weak self] d in self?.skip(by: d) },
+            onAspect: { [weak self] in self?.cycleAspect() },
+            onFullscreen: { [weak self] in self?.window?.toggleFullScreen(nil) },
+            onDanmaku: { [weak self] in self?.toggleDanmakuFromControls() },
+            onEpisodes: { [weak self] in self?.embedOverlay?.state.toggle(.episodes) }
+        )
+        let hv = NSHostingView(rootView: bar)
+        hv.wantsLayer = false
+        host.addSubview(hv)
+        hv.frame = NSRect(x: 0, y: 0, width: host.bounds.width, height: 40)
+        // 只压住底部一条，不铺满画面（铺满会吞掉播放器的鼠标事件）
+        hv.autoresizingMask = [.width, .maxYMargin]
+        controlsHost = hv
+        startControlsTimer()
+    }
+
+    private func startControlsTimer() {
+        controlsTimer?.invalidate()
+        controlsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, MPVEmbedEngine.shared.isActive else { return }
+            let e = MPVEmbedEngine.shared
+            self.controlsModel.pos = e.pos
+            if e.duration > 0 { self.controlsModel.duration = e.duration }
+            self.controlsModel.paused = (e.getString("pause") ?? "no") == "yes"
+            self.controlsModel.danmakuOn = !Self.danmakuHidden
+        }
+    }
+
+    private func stopControlsTimer() {
+        controlsTimer?.invalidate()
+        controlsTimer = nil
+    }
+
+    @MainActor
+    func seekTo(_ t: Double) {
+        let d = max(controlsModel.duration, 0)
+        let target = d > 0 ? min(max(t, 0), d) : max(t, 0)
+        _ = MPVEmbedEngine.shared.command("seek \(String(format: "%.3f", target)) absolute")
+        controlsModel.pos = target
+    }
+
+    @MainActor
+    func skip(by delta: Double) {
+        _ = MPVEmbedEngine.shared.command("seek \(String(format: "%.3f", delta)) relative")
+    }
+
+    @MainActor
+    func togglePlayPause() {
+        _ = MPVEmbedEngine.shared.command("cycle pause")
+        controlsModel.paused.toggle()
+    }
+
+    /// 画面尺寸：适应 → 铺满 → 16:9 → 4:3，循环
+    @MainActor
+    func cycleAspect() {
+        let next = (controlsModel.aspectMode + 1) % PlayerControlsModel.aspectTitles.count
+        controlsModel.aspectMode = next
+        let e = MPVEmbedEngine.shared
+        switch next {
+        case 1:                                   // 铺满：裁切填充
+            e.setProperty("video-aspect-override", "-1")
+            e.setProperty("panscan", "1.0")
+        case 2:                                   // 强制 16:9
+            e.setProperty("panscan", "0")
+            e.setProperty("video-aspect-override", "1.777778")
+        case 3:                                   // 强制 4:3
+            e.setProperty("panscan", "0")
+            e.setProperty("video-aspect-override", "1.333333")
+        default:                                  // 适应：按片源比例
+            e.setProperty("panscan", "0")
+            e.setProperty("video-aspect-override", "-1")
+        }
+        if abs(currentVideoAspect() - danmakuAspectUsed) > 0.02 { refreshDanmakuStyle() }
+    }
+
+    @MainActor
+    private func toggleDanmakuFromControls() {
+        toggleDanmakuVisible()
+        controlsModel.danmakuOn = !Self.danmakuHidden
     }
 
     // MARK: 窗口
@@ -1014,6 +1119,15 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    /// 当前视频画面的宽高比。ASS 的 PlayRes 必须跟画面一致，
+    /// 否则 libass 会把 16:9 的坐标系铺到 4:3 画面上，弹幕整体跑偏/被裁。
+    private var danmakuAspectUsed: Double = 16.0 / 9.0
+
+    private func currentVideoAspect() -> Double {
+        if let a = MPVEngine.ipcQuery("video-params/aspect"), a > 0.3, a < 4.0 { return a }
+        return 16.0 / 9.0
+    }
+
     /// 按片名+集数从弹幕 API 拉取弹幕并热加载（不阻塞播放）
     func loadDanmaku(vodName: String, episode: String) {
         lastDanmakuQuery = (vodName, episode)
@@ -1064,12 +1178,55 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    /// 当前播放标题：弹幕搜索面板拿它当默认关键词
+    var playingTitle: String { currentTitle }
+
+    /// 手动指定弹幕（搜索面板选中某一集后调用）：替换当前弹幕轨
+    @MainActor
+    func applyManualDanmaku(episodeId: Int, episodeTitle: String) {
+        let configured = (UserDefaults.standard.string(forKey: SettingsKey.danmakuAPI) ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let api = configured.isEmpty ? DanmakuClient.defaultBase : configured
+        guard MPVEngine.shared.pid > 0 else {
+            LogStore.shared.warn("弹幕", episodeTitle, "没有 mpv 内核，先起播再加载弹幕")
+            return
+        }
+        Task { @MainActor in
+            do {
+                guard let xml = try await DanmakuClient.commentXML(base: api, episodeId: episodeId),
+                      !xml.isEmpty else { throw DanmakuError.empty }
+                self.danmakuXML = xml
+                self.danmakuEid = episodeId
+                let ass = try self.writeDanmakuAss()
+                self.currentDanmaku = ass
+                let oldSid = self.danmakuSid
+                let r = MPVEngine.sendCommandReply(["sub-add", ass, "select"])
+                guard (r?["error"] as? String) == "success" else {
+                    LogStore.shared.error("弹幕", episodeTitle, "mpv 拒绝加载：\((r?["error"] as? String) ?? "未知")")
+                    return
+                }
+                self.danmakuPath = ass
+                self.danmakuSid = Self.subTrackId(externalPath: ass)
+                if let s = oldSid, s != self.danmakuSid {
+                    _ = MPVEngine.sendCommand(["sub-remove", String(s)])
+                }
+                _ = MPVEngine.sendCommand(["set_property", "sub-delay", String(DanmakuStyle.load().delay)])
+                LogStore.shared.info("弹幕", episodeTitle, "手动加载成功（eid \(episodeId)）")
+            } catch {
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                LogStore.shared.warn("弹幕", episodeTitle, msg)
+            }
+        }
+    }
+
     /// 用当前「弹幕设置」把 XML 重排成 ass：改字号/速度/透明度/延迟后调这里，再用 sub-reload 生效
     @MainActor
     @discardableResult
     func writeDanmakuAss() throws -> String {
         guard !danmakuXML.isEmpty else { throw DanmakuError.empty }
-        let ass = DanmakuAss.convert(xml: danmakuXML)
+        let aspect = currentVideoAspect()
+        danmakuAspectUsed = aspect
+        let ass = DanmakuAss.convert(xml: danmakuXML, aspect: aspect)
         guard !ass.isEmpty else { throw DanmakuError.empty }
         let path = (NSTemporaryDirectory() as NSString).appendingPathComponent("xtv-danmaku-\(danmakuEid > 0 ? danmakuEid : 0).ass")
         try ass.write(toFile: path, atomically: true, encoding: .utf8)
@@ -1084,12 +1241,14 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         let rev = danmakuRev
         let xml = danmakuXML
         let style = DanmakuStyle.load()
+        let aspect = currentVideoAspect()
+        danmakuAspectUsed = aspect
         let oldPath = danmakuPath
         let oldSid = danmakuSid
         let eid = danmakuEid
         // 后台重排：1.5 万条在主线程解析会掉帧
         Task.detached(priority: .utility) {
-            let ass = DanmakuAss.render(items: DanmakuAss.parse(xml: xml), style: style)
+            let ass = DanmakuAss.render(items: DanmakuAss.parse(xml: xml), style: style, aspect: aspect)
             let path = (NSTemporaryDirectory() as NSString)
                 .appendingPathComponent("xtv-danmaku-\(eid)-r\(rev).ass")
             try? ass.write(toFile: path, atomically: true, encoding: .utf8)
@@ -1225,5 +1384,16 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         userClosed = true
         player?.pause()
         AetherKit.shared.pause()
+        // 内嵌内核：关窗即完整销毁（GL render ctx → 事件线程 → mpv_terminate_destroy），
+        // 不靠 deinit，也不跨窗口复用（Monica 复核：deinit 里做 GL 清理时机不可靠）
+        if MPVEmbedEngine.shared.isActive {
+            stopControlsTimer()
+            MPVEmbedEngine.shared.shutdown()
+            embedView = nil
+            embedOverlay = nil
+            controlsHost = nil
+            embedHost = nil
+            window = nil
+        }
     }
 }

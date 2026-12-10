@@ -18,6 +18,28 @@ struct DanmakuMatchResp: Codable {
     let matches: [DanmakuMatch]
 }
 
+/// 弹幕库搜索：条目与集
+struct DanmakuAnime: Codable, Identifiable {
+    let animeId: Int
+    let animeTitle: String
+    let type: String?
+    var id: Int { animeId }
+}
+
+struct DanmakuEpisode: Codable, Identifiable {
+    let episodeId: Int
+    let episodeTitle: String
+    var id: Int { episodeId }
+}
+
+struct DanmakuEpisodeGroup: Codable {
+    let animeTitle: String
+    let episodes: [DanmakuEpisode]?
+}
+
+struct DanmakuAnimeResp: Codable { let animes: [DanmakuAnime]? }
+struct DanmakuEpisodeResp: Codable { let animes: [DanmakuEpisodeGroup]? }
+
 /// 弹幕链路的失败原因要能区分，否则界面上只剩一句"没有弹幕"
 enum DanmakuError: LocalizedError {
     case notConfigured
@@ -90,6 +112,39 @@ enum DanmakuClient {
         for p in strips { t = t.replacingOccurrences(of: p, with: " ", options: .regularExpression) }
         return t.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
             .lowercased()
+    }
+
+    // MARK: 手动搜索（自动匹配失败时自己挑）
+
+    enum SearchError: LocalizedError {
+        case bad(String)
+        var errorDescription: String? { if case .bad(let m) = self { return m }; return nil }
+    }
+
+    /// 按关键词搜番剧/剧集条目
+    static func searchAnime(base: String, keyword: String) async throws -> [DanmakuAnime] {
+        var comp = URLComponents(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v2/search/anime")
+        comp?.queryItems = [URLQueryItem(name: "keyword", value: keyword)]
+        guard let u = comp?.url else { throw SearchError.bad("搜索地址非法") }
+        var r = URLRequest(url: u); r.timeoutInterval = 20
+        let (data, resp) = try await URLSession.shared.data(for: r)
+        guard let h = resp as? HTTPURLResponse, (200...299).contains(h.statusCode) else {
+            throw SearchError.bad("搜索 HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1)")
+        }
+        return (try? JSONDecoder().decode(DanmakuAnimeResp.self, from: data))?.animes ?? []
+    }
+
+    /// 按番剧标题取它的集列表
+    static func searchEpisodes(base: String, animeTitle: String) async throws -> [DanmakuEpisodeGroup] {
+        var comp = URLComponents(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v2/search/episodes")
+        comp?.queryItems = [URLQueryItem(name: "anime", value: animeTitle)]
+        guard let u = comp?.url else { throw SearchError.bad("搜索地址非法") }
+        var r = URLRequest(url: u); r.timeoutInterval = 20
+        let (data, resp) = try await URLSession.shared.data(for: r)
+        guard let h = resp as? HTTPURLResponse, (200...299).contains(h.statusCode) else {
+            throw SearchError.bad("选集 HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1)")
+        }
+        return (try? JSONDecoder().decode(DanmakuEpisodeResp.self, from: data))?.animes ?? []
     }
 
     /// 拉取弹幕 XML 文本
@@ -291,7 +346,7 @@ struct DanmakuStyle: Equatable {
         if d.object(forKey: Keys.delay) != nil { s.delay = d.double(forKey: Keys.delay) }
         if d.object(forKey: Keys.fontSize) != nil { s.fontSize = d.double(forKey: Keys.fontSize) }
         // 旧版默认 40 是「按 40 归一」的基准，换算法后会被沿用成 40px，这里做一次迁移
-        if s.fontSize > 48 { s.fontSize = 25; d.set(25.0, forKey: Keys.fontSize) }
+        if s.fontSize > 72 { s.fontSize = 25; d.set(25.0, forKey: Keys.fontSize) }
         if d.object(forKey: Keys.outline) != nil { s.outline = d.double(forKey: Keys.outline) }
         if d.object(forKey: Keys.spacing) != nil { s.spacing = d.double(forKey: Keys.spacing) }
         if d.object(forKey: Keys.speed) != nil { s.speed = d.double(forKey: Keys.speed) }
@@ -352,15 +407,20 @@ enum DanmakuAss {
     }
 
     /// 排版。延迟不在这里处理，交给 mpv 的 sub-delay；改延迟不需要调用本函数。
-    static func render(items: [DanmakuItem], style: DanmakuStyle) -> String {
+    /// `aspect` 是当前视频画面的宽高比：PlayRes 必须跟画面一致，否则 libass 会把
+    /// 16:9 的坐标系拉伸到 4:3 画面上，弹幕就会跑出画面。
+    static func render(items: [DanmakuItem], style: DanmakuStyle, aspect: Double = 16.0 / 9.0) -> String {
         guard !items.isEmpty else { return "" }
 
-        let base = min(max(style.fontSize, 14), 48)          // 普通弹幕(源 size 25)的像素字号
+        let aspectR = min(max(aspect, 0.6), 3.2)
+        let playH = 1080.0
+        let playW = (playH * aspectR).rounded()
+        let base = min(max(style.fontSize, 14), 72)          // 普通弹幕(源 size 25)的像素字号
         let spacing = min(max(style.spacing, 1.0), 2.0)      // 只放大不压缩
         let pitch = base * 1.3 * spacing                     // 行高即轨道间距
         let fsCap = pitch / 1.25                             // 单条字号上限，保证不跨行
 
-        let usableH = 1080 * min(max(style.area, 0.3), 1.0)
+        let usableH = playH * min(max(style.area, 0.3), 1.0)
         let top0 = 8.0
         let laneCount = max(1, Int((usableH - top0) / pitch))
         let topN = min(3, laneCount / 4)
@@ -368,7 +428,8 @@ enum DanmakuAss {
         let scrollN = laneCount - topN - bottomN             // laneCount ≥ 1 时恒 ≥ 1
         func laneY(_ k: Int) -> Double { top0 + Double(k) * pitch }
 
-        let speed = 260.0 * min(max(style.speed, 0.5), 2.0)  // 像素/秒
+        // 速度按画面宽度等比缩放：窄画面（4:3 老片）不会显得飞快
+        let speed = 260.0 * (playW / 1920.0) * min(max(style.speed, 0.5), 2.0)  // 像素/秒
         let fixedHold = 4.5
         var topFree = [Double](repeating: 0, count: topN)
         var bottomFree = [Double](repeating: 0, count: bottomN)
@@ -380,8 +441,8 @@ enum DanmakuAss {
         let header = """
         [Script Info]
         ScriptType: v4.00+
-        PlayResX: 1920
-        PlayResY: 1080
+        PlayResX: \(Int(playW))
+        PlayResY: \(Int(playH))
         ScaledBorderAndShadow: yes
         WrapStyle: 2
 
@@ -418,22 +479,22 @@ enum DanmakuAss {
                       let i = firstFree(bottomFree, at: t, reversed: true) else { dropped += 1; continue }
                 bottomFree[i] = t + fixedHold
                 let y = laneY(laneCount - bottomN + i)
-                lines.append("Dialogue: 0,\(start),\(time(t + fixedHold)),Danmaku,,0,0,0,,{\\an8\\pos(960,\(y))\(color)\\fs\(fs)}\(text)")
+                lines.append("Dialogue: 0,\(start),\(time(t + fixedHold)),Danmaku,,0,0,0,,{\\an8\\pos(\(Int(playW / 2)),\(y))\(color)\\fs\(fs)}\(text)")
             case 5: // 顶部固定
                 guard style.showTop,
                       let i = firstFree(topFree, at: t) else { dropped += 1; continue }
                 topFree[i] = t + fixedHold
                 let y = laneY(i)
-                lines.append("Dialogue: 0,\(start),\(time(t + fixedHold)),Danmaku,,0,0,0,,{\\an8\\pos(960,\(y))\(color)\\fs\(fs)}\(text)")
+                lines.append("Dialogue: 0,\(start),\(time(t + fixedHold)),Danmaku,,0,0,0,,{\\an8\\pos(\(Int(playW / 2)),\(y))\(color)\\fs\(fs)}\(text)")
             default: // 滚动
                 guard style.showScroll,
                       let i = firstFree(scrollFree, at: t) else { dropped += 1; continue }
                 let w = textWidth(text, size: fs)
                 // 上一条的尾巴离开右边缘（w / speed 秒）即可放下一条，同速不会追尾
                 scrollFree[i] = t + w / speed + 0.15
-                let dur = (1920 + w) / speed
+                let dur = (playW + w) / speed
                 let y = laneY(topN + i)
-                lines.append("Dialogue: 0,\(start),\(time(t + dur)),Danmaku,,0,0,0,,{\\an7\\move(1920,\(y),\(-Int(w)),\(y))\(color)\\fs\(fs)}\(text)")
+                lines.append("Dialogue: 0,\(start),\(time(t + dur)),Danmaku,,0,0,0,,{\\an7\\move(\(Int(playW)),\(y),\(-Int(w)),\(y))\(color)\\fs\(fs)}\(text)")
             }
         }
 
@@ -459,8 +520,8 @@ enum DanmakuAss {
     }
 
     /// 兼容旧调用方；新代码请用 parse + render
-    static func convert(xml: String, style: DanmakuStyle = DanmakuStyle.load()) -> String {
-        render(items: parse(xml: xml), style: style)
+    static func convert(xml: String, style: DanmakuStyle = DanmakuStyle.load(), aspect: Double = 16.0 / 9.0) -> String {
+        render(items: parse(xml: xml), style: style, aspect: aspect)
     }
 
     /// 秒 → ass 时间 H:MM:SS.cc

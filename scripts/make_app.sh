@@ -91,7 +91,23 @@ done
 install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS/xtv" 2>/dev/null || true
 
 # 4. 签名
-codesign --force --deep -s - "$APP" 2>/dev/null || true
+# 复制进来的 framework / dylib 是只读的（-r-xr-xr-x），codesign 改不了签名；
+# 而且 libmpv 刚被 install_name_tool 改过 install name，原签名必然失效。
+# 只读 + 失效签名在 arm64 上会被内核直接 SIGKILL（Code Signature Invalid），
+# 所以必须 chmod 后逐个重签，最后再签整包（--deep 在嵌套 framework 上会失败）。
+chmod -R u+w "$APP" 2>/dev/null || true
+if [ -d "$APP/Contents/Frameworks" ]; then
+  for fw in "$APP/Contents/Frameworks/"*.framework; do
+    [ -d "$fw" ] && codesign --force -s - "$fw" 2>/dev/null || true
+  done
+fi
+if [ -d "$APP/Contents/Resources/lib" ]; then
+  for dy in "$APP/Contents/Resources/lib/"*.dylib; do
+    [ -f "$dy" ] && codesign --force -s - "$dy" 2>/dev/null || true
+  done
+fi
+codesign --force -s - "$APP" 2>/dev/null || true
+codesign --verify "$APP" 2>/dev/null && echo "✅ 签名校验通过" || echo "⚠️ 签名校验未通过（可能打不开）"
 
 # 5. 打包
 cd "$ROOT/build"

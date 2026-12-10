@@ -8,12 +8,13 @@ import SwiftUI
 //              └── NSHostingView（只覆盖面板自己的矩形，不铺满，避免吞掉播放器鼠标事件）
 
 enum EmbedPanel: String, CaseIterable {
-    case none, danmaku, episodes, info
+    case none, danmaku, search, episodes, info
 
     var size: NSSize {
         switch self {
-        case .none: return NSSize(width: 208, height: 34)
+        case .none: return NSSize(width: 300, height: 34)
         case .danmaku: return NSSize(width: 348, height: 620)
+        case .search: return NSSize(width: 348, height: 500)
         case .episodes: return NSSize(width: 348, height: 470)
         case .info: return NSSize(width: 320, height: 430)
         }
@@ -26,15 +27,19 @@ final class EmbedOverlayState: ObservableObject {
     @Published var danmakuHidden = UserDefaults.standard.object(forKey: "xtv.dmHidden") as? Bool ?? false
 
     var onResize: ((NSSize) -> Void)?
+    /// 面板收起后把键盘焦点还给播放画面（否则空格/方向键不生效）
+    var onDismiss: (() -> Void)?
 
     func toggle(_ p: EmbedPanel) {
         panel = (panel == p) ? .none : p
         onResize?(panel.size)
+        if panel == .none { onDismiss?() }
     }
 
     func close() {
         panel = .none
         onResize?(panel.size)
+        onDismiss?()
     }
 }
 
@@ -60,6 +65,7 @@ struct EmbedOverlayView: View {
     private var pillBar: some View {
         HStack(spacing: 6) {
             pill("弹幕", icon: "text.bubble", active: state.panel == .danmaku) { state.toggle(.danmaku) }
+            pill("搜索", icon: "magnifyingglass", active: state.panel == .search) { state.toggle(.search) }
             pill("选集", icon: "list.number", active: state.panel == .episodes) { state.toggle(.episodes) }
             pill("信息", icon: "info.circle", active: state.panel == .info) { state.toggle(.info) }
         }
@@ -88,6 +94,9 @@ struct EmbedOverlayView: View {
                 DanmakuSettingsView { state.close() }
             }
             .frame(height: 560)
+        case .search:
+            DanmakuSearchView { state.close() }
+                .frame(height: 450)
         case .episodes:
             EpisodeListView { state.close() }
                 .frame(height: 420)

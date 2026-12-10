@@ -28,6 +28,7 @@ final class MPVEmbedEngine {
     private(set) var isActive = false
     private var eventThread: Thread?
     private var running = false
+    private weak var glView: MPVGLView?
 
     /// 事件线程写、主线程读，用锁包一层避免撕裂
     private let stateLock = NSLock()
@@ -52,11 +53,13 @@ final class MPVEmbedEngine {
     @MainActor
     func activate(view: MPVGLView) -> Bool {
         if isActive, let h = handle {
+            glView = view
             view.attach(handle: h)
             return true
         }
         guard let h = mpv_create() else { return false }
         handle = h
+        glView = view
         try? FileManager.default.removeItem(atPath: Self.logPath)
         let options: [(String, String)] = [
             ("vo", "libmpv"),
@@ -138,14 +141,28 @@ final class MPVEmbedEngine {
         stateLock.lock(); _pos = 0; _eof = false; stateLock.unlock()
     }
 
-    /// 彻底销毁：先停事件线程，渲染上下文由 view 负责释放
+    /// 彻底销毁。顺序（Monica 复核）：① GL 当前态下释放 render ctx ② 停事件线程 ③ terminate_destroy
+    /// 必须在主线程调用；关窗即调用，不做跨窗口复用。
+    @MainActor
     func shutdown() {
-        guard isActive, let h = handle else { return }
+        guard isActive || handle != nil else { return }
+        glView?.teardown()
+        glView = nil
         running = false
-        mpv_wakeup(h)
+        if let h = handle {
+            mpv_wakeup(h)
+            // 等事件线程退出再销毁句柄：线程还在读事件时销毁会崩
+            let deadline = Date().addingTimeInterval(1.0)
+            while eventThread?.isExecuting == true, Date() < deadline {
+                usleep(20_000)
+            }
+            mpv_terminate_destroy(h)
+        }
         eventThread = nil
         handle = nil
         isActive = false
+        onFileLoaded = nil
+        onPlaybackEnded = nil
     }
 
     // MARK: 命令与属性
@@ -312,6 +329,45 @@ final class MPVGLView: NSOpenGLView {
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { true }
 
+    // MARK: 鼠标：单击抢回键盘焦点，双击切全屏
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        if event.clickCount == 2 {
+            window?.toggleFullScreen(nil)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    // MARK: 键盘：空格播放/暂停，←→ 快退快进（按住 Shift 一次 60 秒），
+    // ↑↓ 音量，F 全屏，M 静音，D 弹幕开关
+    override func keyDown(with event: NSEvent) {
+        let shift = event.modifierFlags.contains(.shift)
+        let e = MPVEmbedEngine.shared
+        switch event.keyCode {
+        case 49:                                    // space
+            PlayerWindow.shared.togglePlayPause()
+        case 123:                                   // ←
+            PlayerWindow.shared.skip(by: shift ? -60 : -10)
+        case 124:                                   // →
+            PlayerWindow.shared.skip(by: shift ? 60 : 10)
+        case 126:                                   // ↑
+            let v = min((e.getDouble("volume") ?? 100) + 5, 130)
+            e.setProperty("volume", String(Int(v.rounded())))
+        case 125:                                   // ↓
+            let v = max((e.getDouble("volume") ?? 100) - 5, 0)
+            e.setProperty("volume", String(Int(v.rounded())))
+        case 3:                                     // F
+            window?.toggleFullScreen(nil)
+        case 46:                                    // M
+            e.command("cycle mute")
+        case 2:                                     // D
+            PlayerWindow.shared.toggleDanmakuVisible()
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
     /// 由引擎在主线程调用：mpv 已 init 完成，可以用当前上下文建渲染上下文
     @MainActor
     func attach(handle: OpaquePointer) {
@@ -354,25 +410,28 @@ final class MPVGLView: NSOpenGLView {
         guard let ctx = openGLContext, let r = renderCtx, let cgl = ctx.cglContextObj else { return }
         ctx.makeCurrentContext()
         CGLLockContext(cgl)
-        let flags = mpv_render_context_update(r)
-        let hasFrame = (flags & 1) != 0      // MPV_RENDER_UPDATE_FRAME
-        lock.lock()
-        let want = needsRedraw || hasFrame
-        needsRedraw = false
-        lock.unlock()
-        if want {
-            let bp = convertToBacking(bounds)
-            _ = ext_mpv_render(r, 0, Int32(max(1, bp.width)), Int32(max(1, bp.height)))
-            ctx.flushBuffer()
-            mpv_render_context_report_swap(r)
-        }
+        // Monica 复核：draw 里不做二次判断。双缓冲后备缓冲 swap 后内容未定义，
+        // 遮挡/移动/浮层变化引发的 expose 也要真渲染，跳过的结果就是黑屏或残帧。
+        let _ = mpv_render_context_update(r)   // 消费 FRAME 标志，保持 mpv 内部状态一致
+        let bp = convertToBacking(bounds)
+        _ = ext_mpv_render(r, 0, Int32(max(1, bp.width)), Int32(max(1, bp.height)))
+        ctx.flushBuffer()
+        mpv_render_context_report_swap(r)
+        lock.lock(); needsRedraw = false; lock.unlock()
         CGLUnlockContext(cgl)
     }
 
-    deinit {
-        if let r = renderCtx {
-            openGLContext?.makeCurrentContext()
-            mpv_render_context_free(r)
-        }
+    /// 主线程显式释放 GL 侧资源（必须早于 mpv_terminate_destroy）
+    @MainActor
+    func teardown() {
+        guard let r = renderCtx else { return }
+        openGLContext?.makeCurrentContext()
+        if let cgl = openGLContext?.cglContextObj { CGLLockContext(cgl) }
+        mpv_render_context_set_update_callback(r, nil, nil)
+        mpv_render_context_free(r)
+        if let cgl = openGLContext?.cglContextObj { CGLUnlockContext(cgl) }
+        renderCtx = nil
+        wake?.cancel()
+        wake = nil
     }
 }

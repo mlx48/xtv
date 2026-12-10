@@ -31,7 +31,7 @@ struct DanmakuSettingsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack { Text("字体大小"); Spacer(); Text("\(Int(style.fontSize))").monospacedDigit() }
                     .font(.system(size: 12))
-                Slider(value: $style.fontSize, in: 14...48, step: 1)
+                Slider(value: $style.fontSize, in: 14...72, step: 1)
             }
             HStack { Text("描边大小"); Spacer(); Text(String(format: "%.1f", style.outline)).monospacedDigit() }
                 .font(.system(size: 12))
