@@ -539,6 +539,9 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
     private var controlsHost: NSHostingView<PlayerControlsBar>?
     private let controlsModel = PlayerControlsModel()
     private var controlsTimer: Timer?
+    /// 画面上拖动的弹幕区域框
+    private var areaEditor: DanmakuAreaEditor?
+    private var areaRefreshTask: Task<Void, Never>?
     var isEmbedded: Bool { MPVEmbedEngine.shared.isActive }
 
     var hasDanmakuData: Bool { !danmakuXML.isEmpty }
@@ -882,6 +885,10 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
             guard let self, let v = self.embedView else { return }
             self.window?.makeFirstResponder(v)
         }
+        embedOverlay?.state.onAdjustArea = { [weak self] in
+            self?.embedOverlay?.state.close()
+            self?.beginDanmakuAreaAdjust()
+        }
         installControls(in: host)
         embedView = gl
         embedHost = host
@@ -894,6 +901,63 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         if let v = embedView { return v }
         _ = embedWindow()
         return embedView!
+    }
+
+    // MARK: 手动拖动弹幕区域
+
+    /// 画面（视频实际画面）在 GL 视图里的矩形；铺满模式就是整个视图
+    private func pictureRectInView() -> NSRect {
+        guard let v = embedView else { return .zero }
+        let b = v.bounds
+        if controlsModel.aspectMode == 1 { return b }        // 铺满：裁切填满
+        let aspect = currentVideoAspect()
+        var w = b.width, h = b.width / aspect
+        if h > b.height { h = b.height; w = b.height * aspect }
+        return NSRect(x: b.midX - w / 2, y: b.midY - h / 2, width: w, height: h)
+    }
+
+    @MainActor
+    func beginDanmakuAreaAdjust() {
+        guard let host = embedHost, let v = embedView else { return }
+        let st = DanmakuStyle.load()
+        if areaEditor == nil {
+            let e = DanmakuAreaEditor(frame: host.bounds)
+            e.autoresizingMask = [.width, .height]
+            e.onChange = { [weak self] top, area in
+                self?.applyDanmakuArea(top: top, area: area)
+            }
+            e.onFinish = { [weak self] in self?.endDanmakuAreaAdjust() }
+            host.addSubview(e)
+            areaEditor = e
+        }
+        guard let e = areaEditor else { return }
+        e.pictureRect = pictureRectInView()
+        e.configure(top: st.top, area: st.area)
+        e.isHidden = false
+        window?.makeFirstResponder(e)
+    }
+
+    @MainActor
+    func endDanmakuAreaAdjust() {
+        areaEditor?.isHidden = true
+        areaRefreshTask?.cancel()
+        refreshDanmakuStyle()
+        if let v = embedView { window?.makeFirstResponder(v) }
+    }
+
+    /// 拖动中实时写回设置并限流重排（80ms 一次，避免每条弹幕都重算 1.5 万行）
+    @MainActor
+    private func applyDanmakuArea(top: Double, area: Double) {
+        var st = DanmakuStyle.load()
+        st.top = top
+        st.area = area
+        st.save()
+        areaRefreshTask?.cancel()
+        areaRefreshTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled else { return }
+            self.refreshDanmakuStyle()
+        }
     }
 
     // MARK: 窗口内控制条（普通播放器该有的东西）

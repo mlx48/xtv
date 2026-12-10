@@ -8,6 +8,8 @@ struct DanmakuSettingsView: View {
     @State private var hidden = UserDefaults.standard.object(forKey: "xtv.dmHidden") as? Bool ?? false
     @State private var pending: Task<Void, Never>?
     var onClose: () -> Void = {}
+    /// 点「拖动调整」：由播放窗口在画面上弹一个可拖动的区域框
+    var onAdjustArea: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -51,7 +53,19 @@ struct DanmakuSettingsView: View {
 
             HStack { Text("显示区域"); Spacer(); Text("\(Int(style.area * 100))%").monospacedDigit() }
                 .font(.system(size: 12))
-            Slider(value: $style.area, in: 0.3...1.0, step: 0.05)
+            Slider(value: $style.area, in: 0.15...1.0, step: 0.05)
+
+            HStack { Text("起始位置"); Spacer(); Text("\(Int(style.top * 100))%").monospacedDigit() }
+                .font(.system(size: 12))
+            Slider(value: $style.top, in: 0...0.8, step: 0.02)
+
+            Button {
+                onAdjustArea()
+            } label: {
+                Label("在画面上拖动调整", systemImage: "rectangle.dashed")
+                    .font(.system(size: 12))
+            }
+            .controlSize(.small)
 
             HStack {
                 Text("弹幕字体").font(.system(size: 12))
@@ -107,7 +121,7 @@ struct DanmakuSettingsView: View {
     /// 只改延迟时不该触发重排
     static func appearanceChanged(_ a: DanmakuStyle, _ b: DanmakuStyle) -> Bool {
         a.fontSize != b.fontSize || a.outline != b.outline || a.spacing != b.spacing
-            || a.speed != b.speed || a.opacity != b.opacity || a.area != b.area
+            || a.speed != b.speed || a.opacity != b.opacity || a.area != b.area || a.top != b.top
             || a.font != b.font || a.showScroll != b.showScroll
             || a.showTop != b.showTop || a.showBottom != b.showBottom
     }
@@ -132,6 +146,8 @@ struct DanmakuSettingsView: View {
 
 struct EpisodeListView: View {
     var onClose: () -> Void = {}
+    /// 点「拖动调整」：由播放窗口在画面上弹一个可拖动的区域框
+    var onAdjustArea: () -> Void = {}
     @State private var tick = 0          // 会话变化时刷新
     @State private var page = 0
 

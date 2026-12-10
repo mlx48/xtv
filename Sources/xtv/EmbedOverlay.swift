@@ -29,6 +29,8 @@ final class EmbedOverlayState: ObservableObject {
     var onResize: ((NSSize) -> Void)?
     /// 面板收起后把键盘焦点还给播放画面（否则空格/方向键不生效）
     var onDismiss: (() -> Void)?
+    /// 弹幕设置面板里点「拖动调整」时回调给播放窗口
+    var onAdjustArea: (() -> Void)?
 
     func toggle(_ p: EmbedPanel) {
         panel = (panel == p) ? .none : p
@@ -91,7 +93,8 @@ struct EmbedOverlayView: View {
         switch state.panel {
         case .danmaku:
             ScrollView {
-                DanmakuSettingsView { state.close() }
+                DanmakuSettingsView(onClose: { state.close() },
+                                    onAdjustArea: { state.onAdjustArea?() })
             }
             .frame(height: 560)
         case .search:

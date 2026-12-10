@@ -328,6 +328,7 @@ struct DanmakuStyle: Equatable {
     var speed: Double = 1.0        // 滚动速度倍数
     var opacity: Double = 1.0      // 不透明度
     var area: Double = 1.0         // 显示区域占画面高度
+    var top: Double = 0            // 显示区域起点（从画面顶部算，占画面高度比例，0~0.8）
     var font: String = "PingFang SC"
     var showScroll = true
     var showTop = true
@@ -336,7 +337,7 @@ struct DanmakuStyle: Equatable {
     enum Keys {
         static let delay = "xtv.dmDelay", fontSize = "xtv.dmFontSize", outline = "xtv.dmOutline"
         static let spacing = "xtv.dmSpacing", speed = "xtv.dmSpeed", opacity = "xtv.dmOpacity"
-        static let area = "xtv.dmArea", font = "xtv.dmFont"
+        static let area = "xtv.dmArea", font = "xtv.dmFont", top = "xtv.dmTop"
         static let showScroll = "xtv.dmShowScroll", showTop = "xtv.dmShowTop", showBottom = "xtv.dmShowBottom"
     }
 
@@ -352,6 +353,8 @@ struct DanmakuStyle: Equatable {
         if d.object(forKey: Keys.speed) != nil { s.speed = d.double(forKey: Keys.speed) }
         if d.object(forKey: Keys.opacity) != nil { s.opacity = d.double(forKey: Keys.opacity) }
         if d.object(forKey: Keys.area) != nil { s.area = d.double(forKey: Keys.area) }
+        if d.object(forKey: Keys.top) != nil { s.top = d.double(forKey: Keys.top) }
+        s.top = min(max(s.top, 0), 0.8)
         if let f = d.string(forKey: Keys.font), !f.isEmpty { s.font = f }
         if d.object(forKey: Keys.showScroll) != nil { s.showScroll = d.bool(forKey: Keys.showScroll) }
         if d.object(forKey: Keys.showTop) != nil { s.showTop = d.bool(forKey: Keys.showTop) }
@@ -368,6 +371,7 @@ struct DanmakuStyle: Equatable {
         d.set(speed, forKey: Keys.speed)
         d.set(opacity, forKey: Keys.opacity)
         d.set(area, forKey: Keys.area)
+        d.set(top, forKey: Keys.top)
         d.set(font, forKey: Keys.font)
         d.set(showScroll, forKey: Keys.showScroll)
         d.set(showTop, forKey: Keys.showTop)
@@ -420,8 +424,10 @@ enum DanmakuAss {
         let pitch = base * 1.3 * spacing                     // 行高即轨道间距
         let fsCap = pitch / 1.25                             // 单条字号上限，保证不跨行
 
-        let usableH = playH * min(max(style.area, 0.3), 1.0)
-        let top0 = 8.0
+        // 显示区域：起点从画面顶部按比例下移，高度按剩余空间截断
+        let topRatio = min(max(style.top, 0), 0.8)
+        let top0 = playH * topRatio + 8
+        let usableH = playH * min(max(style.area, 0.15), 1.0 - topRatio)
         let laneCount = max(1, Int((usableH - top0) / pitch))
         let topN = min(3, laneCount / 4)
         let bottomN = min(3, laneCount / 4)
