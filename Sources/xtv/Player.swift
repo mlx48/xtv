@@ -390,6 +390,43 @@ final class MPVEngine {
         return written > 0
     }
 
+    /// 同 sendCommand，但把 mpv 的 reply 读回来（最多等 1.5 秒）。
+    /// 只看写入字节数不够：写进去了不等于 mpv 接受了（路径不存在、轨道格式不支持都会报 error）。
+    static func sendCommandReply(_ cmd: [String]) -> [String: Any]? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let path = ipcPath
+        guard path.utf8.count < 100 else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+            path.withCString { src in
+                strncpy(dst.bindMemory(to: CChar.self).baseAddress!, src, 99)
+            }
+        }
+        var tv = timeval(tv_sec: 1, tv_usec: 500_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else { return nil }
+        guard let d = try? JSONSerialization.data(withJSONObject: ["command": cmd]),
+              let s = String(data: d, encoding: .utf8) else { return nil }
+        let req = s + "\n"
+        guard req.withCString({ write(fd, $0, strlen($0)) }) > 0 else { return nil }
+        var buf = [UInt8](repeating: 0, count: 8192)
+        let n = read(fd, &buf, buf.count)
+        guard n > 0 else { return nil }
+        let chunk = String(decoding: buf[0..<n], as: UTF8.self)
+        guard let line = chunk.split(separator: "\n").first,
+              let ld = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: ld) as? [String: Any] else { return nil }
+        return obj
+    }
+
     /// 取 mpv 日志里最有价值的几行错误
     static func tailLog() -> String {
         guard let t = try? String(contentsOfFile: logPath, encoding: .utf8) else { return "" }
@@ -779,10 +816,15 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
                     LogStore.shared.info("弹幕", vodName, "弹幕已取到（\(episode)），当前不是 mpv 内核，切到 mpv 才显示")
                     return
                 }
-                // 起播瞬间 IPC socket 可能还没建好，重试几次再判定失败
+                // 起播瞬间 IPC socket 可能还没建好：连不上就重试；连上了但 mpv 报错就一次说清
                 for attempt in 0..<15 {
-                    if MPVEngine.sendCommand(["sub-add", ass, "select"]) {
-                        LogStore.shared.info("弹幕", vodName, "已加载 \(episode)\(attempt > 0 ? "（重试 \(attempt) 次）" : "")")
+                    if let r = MPVEngine.sendCommandReply(["sub-add", ass, "select"]) {
+                        if (r["error"] as? String) == "success" {
+                            LogStore.shared.info("弹幕", vodName, "已加载 \(episode)\(attempt > 0 ? "（重试 \(attempt) 次）" : "")")
+                        } else {
+                            let why = (r["error"] as? String) ?? "未知错误"
+                            LogStore.shared.error("弹幕", vodName, "mpv 拒绝加载弹幕（\(why)）：\(ass)")
+                        }
                         return
                     }
                     try? await Task.sleep(nanoseconds: 300_000_000)

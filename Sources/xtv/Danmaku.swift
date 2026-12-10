@@ -40,8 +40,10 @@ enum DanmakuError: LocalizedError {
 }
 
 enum DanmakuClient {
-    /// 用片名匹配弹幕，返回第一个匹配的 episodeId；没匹配返回 nil
-    static func match(base: String, fileName: String) async throws -> Int? {
+    /// 用片名匹配弹幕，返回集数一致的 episodeId；没匹配返回 nil
+    /// 同一个片名常常匹配到多集（甚至同名不同版本的剧），只挑集数对得上的那条，
+    /// 对不上宁可不出弹幕，也不要把第 5 集的弹幕盖到第 1 集上。
+    static func match(base: String, fileName: String, episode: String? = nil) async throws -> Int? {
         let url = "\(base.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/api/v2/match"
         guard let u = URL(string: url) else { throw DanmakuError.request("地址非法：\(url)") }
         var r = URLRequest(url: u); r.httpMethod = "POST"; r.timeoutInterval = 20
@@ -53,7 +55,16 @@ enum DanmakuClient {
             throw DanmakuError.request("match HTTP \(code)")
         }
         let d = try JSONDecoder().decode(DanmakuMatchResp.self, from: data)
-        return d.isMatched ? d.matches.first?.episodeId : nil
+        guard d.isMatched, !d.matches.isEmpty else { return nil }
+        if d.matches.count == 1 { return d.matches[0].episodeId }
+        if let ep = episode?.filter(\.isNumber), !ep.isEmpty, let want = Int(ep) {
+            for m in d.matches {
+                let digits = m.episodeTitle.filter(\.isNumber)
+                if !digits.isEmpty, Int(digits) == want { return m.episodeId }
+            }
+            return nil   // 多集但集数对不上：不猜
+        }
+        return d.matches.first?.episodeId
     }
 
     /// 拉取弹幕 XML 文本
@@ -85,8 +96,8 @@ enum DanmakuClient {
         // 去掉集数/话数标记
         clean = clean.replacingOccurrences(of: #"\s*第?\s*[0-9]{1,4}\s*[集话期回]"#,
                                            with: " ", options: .regularExpression)
-        // 去掉常见画质/语言标签
-        clean = clean.replacingOccurrences(of: #"\b(HD|UHD|4K|8K|1080P|720P|2160P|国语|粤语|中字|中英|TC|TS|HDTV|WEB-DL|蓝光|高清)\b"#,
+        // 去掉常见画质/语言标签；\b 紧贴中文不生效，改用 ASCII 边界的 lookaround
+        clean = clean.replacingOccurrences(of: #"(?<![A-Za-z0-9])(HD|UHD|4K|8K|1080P|720P|2160P|国语|粤语|中字|中英|TC|TS|HDTV|WEB-DL|蓝光|高清)(?![A-Za-z0-9])"#,
                                            with: " ", options: .regularExpression, range: nil)
         clean = clean.replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
         clean = clean.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -116,12 +127,14 @@ enum DanmakuClient {
         guard !base.trimmingCharacters(in: .whitespaces).isEmpty else { throw DanmakuError.notConfigured }
         let tries = candidates(vodName: fileName, episode: episode)
         var lastRequestError: Error?
+        var lastEmpty = false
         for name in tries {
             do {
-                guard let eid = try await match(base: base, fileName: name) else { continue }
+                guard let eid = try await match(base: base, fileName: name, episode: episode) else { continue }
                 guard let xml = try await commentXML(base: base, episodeId: eid) else { continue }
                 let ass = DanmakuAss.convert(xml: xml)
-                guard !ass.isEmpty else { throw DanmakuError.empty }
+                // 某个候选匹配到了但弹幕为空，不代表后面的候选也没有，继续试
+                guard !ass.isEmpty else { lastEmpty = true; continue }
                 let path = (NSTemporaryDirectory() as NSString).appendingPathComponent("xtv-danmaku-\(eid).ass")
                 try ass.write(toFile: path, atomically: true, encoding: .utf8)
                 return path
@@ -134,6 +147,7 @@ enum DanmakuClient {
             }
         }
         if let e = lastRequestError { throw e }
+        if lastEmpty { throw DanmakuError.empty }
         throw DanmakuError.noMatch(tries.first ?? fileName)
     }
 }
@@ -153,8 +167,9 @@ enum DanmakuAss {
             let p = String(xml[pRange]).split(separator: ",")
             let text = String(xml[tRange]).trimmingCharacters(in: .whitespacesAndNewlines)
             if p.count >= 4, let time = Double(p[0]), let mode = Int(p[1]),
-               let size = Int(p[2]), let color = Int(p[3]), !text.isEmpty {
-                items.append((time, mode, size, color, text))
+               let size = Int(p[2]), let color = Int(p[3]), !text.isEmpty,
+               (1...6).contains(mode) {   // 7/8 是高级/代码弹幕，位置由脚本决定，转了会乱位
+                items.append((time, mode, size, color, decodeEntities(text)))
             }
         }
         items.sort { $0.time < $1.time }
@@ -183,8 +198,15 @@ enum DanmakuAss {
 
         for it in items {
             let start = time(it.time)
-            let colorHex = String(format: "&H00%06X", it.color & 0xFFFFFF)
-            let text = it.text.replacingOccurrences(of: "{", with: "｛")
+            // ASS 的 &HBBGGRR：接口给的十进制颜色是 RGB，必须换序，否则红色弹幕会渲染成绿色
+            let rgb = it.color & 0xFFFFFF
+            let r = (rgb >> 16) & 0xFF
+            let g = (rgb >> 8) & 0xFF
+            let b = rgb & 0xFF
+            let colorHex = String(format: "&H00%02X%02X%02X&", b, g, r)
+            // 花括号和反斜杠必须清掉：{} 会开启 ass 覆盖块，\N \h 这类会被 libass 当控制符
+            let text = it.text.replacingOccurrences(of: "\\", with: "＼")
+                               .replacingOccurrences(of: "{", with: "｛")
                                .replacingOccurrences(of: "}", with: "｝")
                                .replacingOccurrences(of: "\n", with: " ")
             var line = ""
@@ -210,6 +232,32 @@ enum DanmakuAss {
             header += line + "\n"
         }
         return header
+    }
+
+    /// 正则解析不会自动解 XML 实体，弹幕里 @某人、<3、&quot; 很常见，必须手动还原
+    static func decodeEntities(_ s: String) -> String {
+        guard s.contains("&") else { return s }
+        var t = s
+        let named = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""),
+                     ("&apos;", "'"), ("&nbsp;", " "), ("&amp;", "&")]
+        for (k, v) in named { t = t.replacingOccurrences(of: k, with: v) }
+        if let re = try? NSRegularExpression(pattern: #"&#(x?)([0-9A-Fa-f]+);"#) {
+            let ns = t as NSString
+            var out = ""
+            var cursor = 0
+            for m in re.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
+                out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                let hex = ns.substring(with: m.range(at: 1)).isEmpty == false
+                let digits = ns.substring(with: m.range(at: 2))
+                if let code = UInt32(digits, radix: hex ? 16 : 10), let u = Unicode.Scalar(code) {
+                    out.append(Character(u))
+                }
+                cursor = m.range.location + m.range.length
+            }
+            if cursor < ns.length { out += ns.substring(from: cursor) }
+            t = out
+        }
+        return t
     }
 
     /// 秒 → ass 时间 H:MM:SS.cc
