@@ -77,7 +77,7 @@ struct EmbedOverlayView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if state.barVisible {
-                pillBar.transition(.opacity)
+                pillBar
             }
 
             if state.panel != .none {
@@ -87,11 +87,9 @@ struct EmbedOverlayView: View {
                     .environment(\.colorScheme, .dark)
                     .background(DarkPanelBackground(radius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.14), lineWidth: 1))
-                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(0)
-        .animation(.easeOut(duration: 0.15), value: state.barVisible)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onHover { over in
             if over { state.wake() }
             state.onChromeChange?()
@@ -104,6 +102,10 @@ struct EmbedOverlayView: View {
             pill("搜索", icon: "magnifyingglass", active: state.panel == .search) { state.toggle(.search) }
             pill("选集", icon: "list.number", active: state.panel == .episodes) { state.toggle(.episodes) }
             pill("信息", icon: "info.circle", active: state.panel == .info) { state.toggle(.info) }
+            if state.panel != .none {
+                // 面板内的 × 在 OpenGL 容器里可能被吃掉点击，这里给一个一定点得动的收起入口
+                pill("收起", icon: "xmark", active: false) { PlayerWindow.shared.closePanels() }
+            }
         }
     }
 
@@ -127,18 +129,18 @@ struct EmbedOverlayView: View {
         switch state.panel {
         case .danmaku:
             ScrollView {
-                DanmakuSettingsView(onClose: { state.close() },
+                DanmakuSettingsView(onClose: nil,
                                     onAdjustArea: { state.onAdjustArea?() })
             }
             .frame(height: 560)
         case .search:
-            DanmakuSearchView { state.close() }
+            DanmakuSearchView()
                 .frame(height: 450)
         case .episodes:
-            EpisodeListView { state.close() }
+            EpisodeListView()
                 .frame(height: 420)
         case .info:
-            PlaybackInfoView { state.close() }
+            PlaybackInfoView()
                 .frame(height: 390)
         case .none:
             EmptyView()
@@ -146,41 +148,100 @@ struct EmbedOverlayView: View {
     }
 }
 
-/// 把 SwiftUI 浮层塞进播放窗口，并让它只占自己的矩形
+/// 把 SwiftUI 浮层放进一个独立的无边框子窗口：
+/// 内嵌进 OpenGL 播放视图时，SwiftUI 的命中区域会和绘制错位（看得见点不着），
+/// 换成真正的 NSPanel 后点击可靠，且能跟着播放窗口一起移动。
+private final class OverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class ClearView: NSView {
+}
+
 final class EmbedOverlayController {
-    let hosting: NSHostingView<EmbedOverlayView>
     let state = EmbedOverlayState()
-    private weak var container: NSView?
+    private let panel: OverlayPanel
+    private let hosting: NSHostingView<EmbedOverlayView>
+    private let holder = ClearView()
+    /// SwiftUI 里那颗 × 在非激活浮层窗口上偶发收不到点击，这里再叠一个 AppKit 按钮兜底
+    private let closeButton = NSButton()
+    private weak var owner: NSWindow?
+
+    var window: NSWindow { panel }
 
     init(container: NSView) {
-        self.container = container
+        owner = container.window
         hosting = NSHostingView(rootView: EmbedOverlayView(state: state))
-        hosting.wantsLayer = false
-        container.addSubview(hosting)
+        panel = OverlayPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 520),
+                        styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.contentView?.wantsLayer = true
+        panel.hasShadow = false
+        panel.level = .floating
+        panel.isMovable = false
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        holder.wantsLayer = true
+        holder.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        holder.addSubview(hosting)
+        closeButton.isBordered = false
+        closeButton.bezelStyle = .regularSquare
+        closeButton.imagePosition = .imageOnly
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭")
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.target = self
+        closeButton.action = #selector(closeTapped)
+        closeButton.toolTip = "关闭（Esc）"
+        holder.addSubview(closeButton)
+        closeButton.isHidden = true
+        panel.contentView = holder
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
         state.onResize = { [weak self] size in self?.layout(size) }
         state.onChromeChange = { [weak self] in self?.chromeChanged() }
         layout(state.panel.size)
-        hosting.isHidden = true
+        if let w = owner {
+            w.addChildWindow(panel, ordered: .above)
+            for name in [NSWindow.didResizeNotification, NSWindow.didMoveNotification, NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
+                NotificationCenter.default.addObserver(forName: name, object: w, queue: .main) { [weak self] _ in
+                    guard let self else { return }
+                    MainActor.assumeIsolated { self.layout(self.state.panel.size) }
+                }
+            }
+        }
+        panel.orderOut(nil)
     }
 
     func show() {
-        hosting.isHidden = false
         layout(state.panel.size)
+        panel.orderFront(nil)
         state.wake()
     }
 
     func hide() {
-        hosting.isHidden = true
+        panel.orderOut(nil)
         state.barVisible = false
     }
 
-    var isVisible: Bool { !hosting.isHidden }
+    /// 强制收起：面板状态一起清掉，避免只隐藏窗口、状态还停在某个 panel 上
+    func forceHide() {
+        state.panel = .none
+        state.barVisible = false
+        panel.orderOut(nil)
+    }
+
+    var isVisible: Bool { panel.isVisible }
 
     /// 鼠标晃进画面 → 露出胶囊条
     func wake() {
-        if hosting.isHidden {
-            hosting.isHidden = false
+        if !panel.isVisible {
             layout(state.panel.size)
+            panel.orderFront(nil)
         }
         state.wake()
     }
@@ -189,30 +250,51 @@ final class EmbedOverlayController {
     func hideIfIdle() {
         guard state.panel == .none else { return }
         state.barVisible = false
-        hosting.isHidden = true
+        panel.orderOut(nil)
     }
 
-    /// 胶囊条收了且没开面板，就让浮层整体隐形，鼠标事件交回画面
     private func chromeChanged() {
         if state.panel != .none {
             state.hold()
-            if hosting.isHidden {
-                hosting.isHidden = false
-                layout(state.panel.size)
-            }
             state.barVisible = true
-        } else if !state.barVisible {
-            hosting.isHidden = true
+            layout(state.panel.size)   // 胶囊条显隐会改变需要的总高度
+            panel.orderFront(nil)
+        } else if state.barVisible {
+            layout(state.panel.size)   // 只剩胶囊条，窗口收到 44 高
+            panel.orderFront(nil)
+        } else {
+            panel.orderOut(nil)
         }
     }
 
-    /// 左上角对齐：窗口变大变小时都贴在左上
+    @objc private func closeTapped() { forceHide() }
+
+    /// 左上角对齐播放窗口：窗口移动/缩放都贴左上
     func layout(_ size: NSSize) {
-        guard let c = container else { return }
+        guard let w = owner else { return }
         let pad: CGFloat = 12
-        let h = min(size.height, max(60, c.bounds.height - pad * 2))
-        let w = min(size.width, max(120, c.bounds.width - pad * 2))
-        hosting.frame = NSRect(x: pad, y: c.bounds.height - h - pad, width: w, height: h)
-        hosting.autoresizingMask = [.minYMargin]
+        // 胶囊条状态下没有面板内容，宽度按胶囊条实际宽度给，避免被算成 0
+        let barH: CGFloat = state.barVisible ? 44 : 4
+        let base = state.panel == .none ? NSSize(width: 380, height: 0) : size
+        let f = w.frame
+        let h = min(base.height + barH, max(60, f.height - pad * 2))
+        let wd = min(base.width, max(120, f.width - pad * 2))
+        // 顶部再让出播放窗口标题栏的高度，胶囊条不压在红绿灯上
+        panel.setFrame(NSRect(x: f.minX + pad, y: f.maxY - pad - 34 - h, width: wd, height: h), display: true)
+        hosting.frame = NSRect(x: 0, y: 0, width: wd, height: h)
+        holder.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView?.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        // 面板头部右上角放 ×（SwiftUI 内容顶部偏移 44 的胶囊条 + 8 间距 + 12 内边距）
+        if state.panel == .none {
+            closeButton.isHidden = true
+        } else {
+            closeButton.isHidden = false
+            closeButton.frame = NSRect(x: wd - 57, y: h - 88, width: 26, height: 26)
+        }
+        hosting.autoresizingMask = [.width, .height]
+        panel.contentView?.layoutSubtreeIfNeeded()
     }
 }

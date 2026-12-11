@@ -7,7 +7,7 @@ struct DanmakuSettingsView: View {
     @State private var style = DanmakuStyle.load()
     @State private var hidden = UserDefaults.standard.object(forKey: "xtv.dmHidden") as? Bool ?? false
     @State private var pending: Task<Void, Never>?
-    var onClose: () -> Void = {}
+    var onClose: (() -> Void)? = nil
     /// 点「拖动调整」：由播放窗口在画面上弹一个可拖动的区域框
     var onAdjustArea: () -> Void = {}
 
@@ -23,8 +23,16 @@ struct DanmakuSettingsView: View {
                     Text("未匹配").font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button { onClose() } label: { Image(systemName: "xmark") }
+                if let onClose {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help("关闭（Esc）")
+                }
             }
 
             stepperRow("延迟显示", value: $style.delay, range: -60...60, step: 1, unit: "s",
@@ -145,7 +153,7 @@ struct DanmakuSettingsView: View {
 // MARK: - 选集（播放页右侧列表，点哪集切哪集）
 
 struct EpisodeListView: View {
-    var onClose: () -> Void = {}
+    var onClose: (() -> Void)? = nil
     /// 点「拖动调整」：由播放窗口在画面上弹一个可拖动的区域框
     var onAdjustArea: () -> Void = {}
     @State private var tick = 0          // 会话变化时刷新
@@ -169,8 +177,16 @@ struct EpisodeListView: View {
                     }
                 }
                 Spacer()
-                Button { onClose() } label: { Image(systemName: "xmark") }
+                if let onClose {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help("关闭（Esc）")
+                }
             }
 
             if eps.isEmpty {

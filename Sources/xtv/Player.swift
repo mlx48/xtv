@@ -537,6 +537,16 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
     private(set) var embedOverlay: EmbedOverlayController?
 
     /// 鼠标晃动/点击画面 → 露出顶部胶囊条和底部控制条，静置几秒自动收起（沉浸观影）
+    /// 关掉播放器里的浮层（弹幕/选集/搜索/信息），并同步隐藏浮层容器
+    @MainActor func closePanels() {
+        guard let ov = embedOverlay else {
+            DanmakuPanel.shared.hide(); EpisodePanel.shared.hide(); PlaybackInfoPanel.shared.hide()
+            return
+        }
+        ov.forceHide()
+        if let v = embedView { window?.makeFirstResponder(v) }
+    }
+
     @MainActor func wakeOverlay() {
         controlsHost?.isHidden = false
         embedOverlay?.wake()
@@ -569,6 +579,7 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
     private var controlsTimer: Timer?
     private var chromeHideTask: Task<Void, Never>?
     private var mouseMonitor: Any?
+    private var escMonitor: Any?
     /// 画面上拖动的弹幕区域框
     private var areaEditor: DanmakuAreaEditor?
     private var areaRefreshTask: Task<Void, Never>?
@@ -1032,8 +1043,19 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         // 鼠标在窗口里一有动作就把控制条叫回来
         if mouseMonitor == nil {
             mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] e in
-                guard let self, e.window === self.window else { return e }
+                guard let self, e.window === self.window || e.window === self.embedOverlay?.window else { return e }
                 self.wakeOverlay()
+                return e
+            }
+        }
+        if escMonitor == nil {
+            // Esc 先关浮层，没有浮层时才交给 mpv（退出全屏等）
+            escMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] e in
+                guard let self, e.window === self.window || e.window === self.embedOverlay?.window, e.keyCode == 53 else { return e }
+                if let ov = self.embedOverlay, ov.state.panel != .none {
+                    self.closePanels()
+                    return nil
+                }
                 return e
             }
         }
@@ -1054,6 +1076,7 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
 
     @MainActor private func stopMouseMonitor() {
         if let m = mouseMonitor { NSEvent.removeMonitor(m); mouseMonitor = nil }
+        if let m = escMonitor { NSEvent.removeMonitor(m); escMonitor = nil }
         chromeHideTask?.cancel(); chromeHideTask = nil
     }
 

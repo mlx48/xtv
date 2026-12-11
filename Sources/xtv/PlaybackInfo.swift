@@ -15,13 +15,15 @@ struct PlaybackInfoView: View {
                 Image(systemName: "info.circle").font(.caption)
                 Text("播放信息").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Button { onClose?() } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.white.opacity(0.55))
+                if let onClose {
+                    Button { onClose() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭（点画面或按 Esc 也会收起）")
                 }
-                .buttonStyle(.plain)
-                .help("关闭（点画面或按 Esc 也会收起）")
             }
             .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 8)
 

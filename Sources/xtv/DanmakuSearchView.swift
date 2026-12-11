@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 弹幕搜索：自动匹配没中或想换弹幕库条目时，自己搜、自己选
 struct DanmakuSearchView: View {
-    var onClose: () -> Void
+    var onClose: (() -> Void)? = nil
 
     @State private var keyword: String = PlayerWindow.shared.playingTitle
     @State private var animes: [DanmakuAnime] = []
@@ -22,9 +22,11 @@ struct DanmakuSearchView: View {
             HStack(spacing: 6) {
                 Text("弹幕搜索").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
-                }.buttonStyle(.plain)
+                if let onClose {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    }.buttonStyle(.plain)
+                }
             }
 
             HStack(spacing: 6) {
