@@ -11,8 +11,8 @@ android {
         applicationId = "com.mlx48.xtv"
         minSdk = 23
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.0.8"
+        versionCode = 9
+        versionName = "0.0.9"
     }
 
     flavorDimensions += "target"

@@ -77,13 +77,89 @@ struct EmbyItem: Identifiable, Hashable {
     }
 }
 
+struct EmbyAudio: Identifiable, Hashable {
+    let id: Int
+    let codec: String
+    let profile: String
+    let channels: Int
+    let lang: String
+    let title: String
+    let bitrate: Int
+    var isDefault: Bool = false
+
+    var channelText: String {
+        switch channels {
+        case 1: return "单声道"
+        case 2: return "立体声"
+        case 6: return "5.1"
+        case 8: return "7.1"
+        case 0: return ""
+        default: return "\(channels) 声道"
+        }
+    }
+    /// 「DTS-HD MA 5.1 · 中文 · 3.2 Mbps」
+    var label: String {
+        var p: [String] = []
+        let c = codec.uppercased()
+        let name = profile.isEmpty || profile.lowercased() == "lc" ? c : "\(c) \(profile)"
+        if !name.isEmpty { p.append(name) }
+        if !channelText.isEmpty { p.append(channelText) }
+        if !lang.isEmpty { p.append(EmbyLang.name(lang)) }
+        if bitrate > 0 { p.append("\(bitrate / 1000) kbps") }
+        return p.joined(separator: " · ")
+    }
+}
+
+struct EmbySub: Identifiable, Hashable {
+    let id: Int
+    let codec: String
+    let lang: String
+    let title: String
+    var isDefault: Bool = false
+    var isForced: Bool = false
+
+    var label: String {
+        let n = title.isEmpty ? EmbyLang.name(lang) : title
+        var p = [n]
+        if isForced { p.append("强制") }
+        if !codec.isEmpty { p.append(codec.uppercased()) }
+        return p.joined(separator: " · ")
+    }
+}
+
+enum EmbyLang {
+    static func name(_ code: String) -> String {
+        switch code.lowercased() {
+        case "chi", "zh", "zho", "zh-cn", "zh-hans", "chs": return "中文"
+        case "cht", "zh-tw", "zh-hant": return "繁体中文"
+        case "eng", "en": return "英语"
+        case "jpn", "ja": return "日语"
+        case "kor", "ko": return "韩语"
+        case "fra", "fre", "fr": return "法语"
+        case "deu", "ger", "de": return "德语"
+        case "spa", "es": return "西班牙语"
+        case "rus", "ru": return "俄语"
+        case "und", "": return ""
+        default: return code
+        }
+    }
+}
+
 struct EmbyVersion: Identifiable, Hashable {
     let id: String
     let name: String
     let container: String
     let size: Double        // 字节
-    let height: Int
+    var height: Int
     let bitrate: Int
+    var width: Int = 0
+    var videoCodec: String = ""
+    var videoProfile: String = ""
+    var hdr: String = ""            // HDR10 / HLG / Dolby Vision / ""
+    var frameRate: Double = 0
+    var audios: [EmbyAudio] = []
+    var subs: [EmbySub] = []
+    var path: String = ""
 
     var resText: String { height > 0 ? "\(height)p" : "" }
     var sizeText: String {
@@ -91,6 +167,21 @@ struct EmbyVersion: Identifiable, Hashable {
         let gb = size / 1_073_741_824
         return gb >= 1 ? String(format: "%.1f GB", gb) : String(format: "%.0f MB", size / 1_048_576)
     }
+    /// 「2160p · HEVC · HDR10 · 45 Mbps」
+    var videoLine: String {
+        var p: [String] = []
+        if height > 0 { p.append("\(height)p") }
+        else if width > 0 { p.append("\(width)×\(height)") }
+        if !videoCodec.isEmpty { p.append(videoCodec.uppercased()) }
+        if !videoProfile.isEmpty, videoProfile.lowercased() != "main 10", videoProfile.lowercased() != "main" {
+            p.append(videoProfile)
+        }
+        if !hdr.isEmpty { p.append(hdr) }
+        if frameRate > 0 { p.append(String(format: "%.3f fps", frameRate)) }
+        if bitrate > 0 { p.append(bitrate >= 1_000_000 ? "\(bitrate / 1_000_000) Mbps" : "\(bitrate / 1000) kbps") }
+        return p.joined(separator: " · ")
+    }
+
     /// 「1080p · MKV · 12.3 GB」，缺什么省什么
     var label: String {
         var parts: [String] = []
@@ -349,13 +440,60 @@ enum EmbyClient {
         guard let j = try? await req("\(ses.base)/emby/Items/\(itemId)/PlaybackInfo?UserId=\(ses.userId)", session: ses, method: "POST", body: body),
               let srcs = j["MediaSources"] as? [[String: Any]] else { return [] }
         return srcs.enumerated().map { i, d in
-            EmbyVersion(id: d["Id"] as? String ?? "",
-                        name: d["Name"] as? String ?? "版本 \(i + 1)",
-                        container: d["Container"] as? String ?? "",
-                        size: (d["Size"] as? NSNumber)?.doubleValue ?? 0,
-                        height: (d["Height"] as? NSNumber)?.intValue ?? 0,
-                        bitrate: (d["Bitrate"] as? NSNumber)?.intValue ?? 0)
+            var v = EmbyVersion(id: d["Id"] as? String ?? "",
+                                name: d["Name"] as? String ?? "版本 \(i + 1)",
+                                container: d["Container"] as? String ?? "",
+                                size: (d["Size"] as? NSNumber)?.doubleValue ?? 0,
+                                height: (d["Height"] as? NSNumber)?.intValue ?? 0,
+                                bitrate: (d["Bitrate"] as? NSNumber)?.intValue ?? 0)
+            v.width = (d["Width"] as? NSNumber)?.intValue ?? 0
+            v.path = d["Path"] as? String ?? ""
+
+            let streams = d["MediaStreams"] as? [[String: Any]] ?? []
+            for st in streams {
+                let type = (st["Type"] as? String ?? "").lowercased()
+                let idx = (st["Index"] as? NSNumber)?.intValue ?? 0
+                if type == "video" {
+                    if v.height == 0 { v.height = (st["Height"] as? NSNumber)?.intValue ?? 0 }
+                    if v.width == 0 { v.width = (st["Width"] as? NSNumber)?.intValue ?? 0 }
+                    v.videoCodec = st["Codec"] as? String ?? ""
+                    v.videoProfile = st["Profile"] as? String ?? ""
+                    v.hdr = hdrText(st)
+                    if let fr = (st["RealFrameRate"] as? NSNumber)?.doubleValue ?? (st["FrameRate"] as? NSNumber)?.doubleValue {
+                        v.frameRate = fr
+                    }
+                } else if type == "audio" {
+                    v.audios.append(EmbyAudio(id: idx,
+                                              codec: st["Codec"] as? String ?? "",
+                                              profile: st["Profile"] as? String ?? "",
+                                              channels: (st["Channels"] as? NSNumber)?.intValue ?? 0,
+                                              lang: st["Language"] as? String ?? "",
+                                              title: st["Title"] as? String ?? st["DisplayTitle"] as? String ?? "",
+                                              bitrate: (st["BitRate"] as? NSNumber)?.intValue ?? 0,
+                                              isDefault: st["IsDefault"] as? Bool ?? false))
+                } else if type == "subtitle" {
+                    v.subs.append(EmbySub(id: idx,
+                                          codec: st["Codec"] as? String ?? "",
+                                          lang: st["Language"] as? String ?? "",
+                                          title: st["Title"] as? String ?? "",
+                                          isDefault: st["IsDefault"] as? Bool ?? false,
+                                          isForced: st["IsForced"] as? Bool ?? false))
+                }
+            }
+            return v
         }
+    }
+
+    /// 动态范围：优先 VideoRangeType（Dolby Vision / HDR10 / HLG），退回 VideoRange
+    static func hdrText(_ st: [String: Any]) -> String {
+        let t = (st["VideoRangeType"] as? String ?? "").uppercased()
+        if t.contains("DOLBYVISION") || t.contains("DOVI") { return "Dolby Vision" }
+        if t.contains("HDR10PLUS") || t.contains("HDR10+") { return "HDR10+" }
+        if t.contains("HDR10") { return "HDR10" }
+        if t.contains("HLG") { return "HLG" }
+        let r = (st["VideoRange"] as? String ?? "").uppercased()
+        if r == "HDR" { return "HDR" }
+        return ""
     }
 
     /// 单片完整信息（People / Studios / Taglines 只有详情接口给得全）
@@ -1189,128 +1327,203 @@ struct EmbyDetailSheet: View {
     @State private var versions: [EmbyVersion] = []
     @State private var verIndex = 0
 
+    private var backdrop: String {
+        guard let ses = vm.ses else { return "" }
+        return "\(ses.base)/emby/Items/\(item.id)/Images/Backdrop/0?maxWidth=1200&quality=90&api_key=\(ses.token)"
+    }
+
     private var selectedSource: String? {
         versions.count > 1 ? versions[min(verIndex, versions.count - 1)].id : nil
     }
 
+    private var current: EmbyVersion? {
+        versions.isEmpty ? nil : versions[min(verIndex, versions.count - 1)]
+    }
+
+    private var directors: [EmbyPerson] { item.people.filter { $0.kind == "Director" } }
+    private var writers: [EmbyPerson] { item.people.filter { $0.kind == "Writer" } }
+    private var actors: [EmbyPerson] { item.people.filter { $0.kind == "Actor" } }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 18) {
-                AsyncImage(url: URL(string: item.pic)) { p in
-                    if let img = p.image { img.resizable().aspectRatio(contentMode: .fill) }
-                    else { Color.gray.opacity(0.15) }
+            header
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    overviewBlock
+                    mediaBlock
+                    peopleBlock
                 }
-                .frame(width: 158, height: 230).clipShape(RoundedRectangle(cornerRadius: 8))
-
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(item.name).font(.title2.bold()).lineLimit(1)
-                        Spacer()
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark.circle.fill").font(.title3)
-                        }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                        .help("关闭")
-                    }
-
-                    if let tag = item.taglines.first, !tag.isEmpty {
-                        Text(tag).font(.callout).italic().foregroundStyle(.secondary).lineLimit(2)
-                    }
-
-                    // 元信息行：缺哪段省哪段，不写「未知」
-                    HStack(spacing: 10) {
-                        if !item.year.isEmpty { Text(item.year) }
-                        if item.rating > 0 {
-                            Label(String(format: "%.1f", item.rating), systemImage: "star.fill")
-                                .labelStyle(.titleAndIcon)
-                        }
-                        if !item.runtimeText.isEmpty { Text(item.runtimeText) }
-                        if !item.officialRating.isEmpty {
-                            Text(item.officialRating)
-                                .padding(.horizontal, 6).padding(.vertical, 1)
-                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.secondary.opacity(0.5), lineWidth: 1))
-                        }
-                        if !item.remark.isEmpty { Text(item.remark) }
-                    }
-                    .font(.caption).foregroundStyle(.secondary)
-
-                    if !item.genres.isEmpty || !item.studios.isEmpty {
-                        HStack(spacing: 8) {
-                            if !item.genres.isEmpty {
-                                Text(item.genres.prefix(4).joined(separator: " · "))
-                            }
-                            if !item.studios.isEmpty {
-                                Text("出品：\(item.studios.prefix(2).joined(separator: "、"))")
-                            }
-                        }
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-
-                    ScrollView {
-                        Text(item.overview.isEmpty ? "暂无简介" : item.overview)
-                            .font(.callout).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 116)
-
-                    Spacer(minLength: 0)
-
-                    HStack(spacing: 10) {
-                        Button {
-                            let mid = selectedSource
-                            dismiss()
-                            vm.play(item, header: server.name, mediaSourceId: mid)
-                        } label: {
-                            Label(item.progress > 0 ? "从 \(Int(item.progress * 100))% 继续" : "播放", systemImage: "play.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        Button(item.played ? "标记为未看" : "标记为已看") {
-                            vm.togglePlayed(item); dismiss()
-                        }
-                        .buttonStyle(.bordered)
-
-                        // 版本切换：只有 1 个版本时整个入口不渲染
-                        if versions.count > 1 {
-                            Menu {
-                                ForEach(Array(versions.enumerated()), id: \.offset) { i, v in
-                                    Button {
-                                        verIndex = i
-                                    } label: {
-                                        if i == verIndex { Label(v.label, systemImage: "checkmark") }
-                                        else { Text(v.label) }
-                                    }
-                                }
-                            } label: {
-                                Label("版本：\(versions[min(verIndex, versions.count - 1)].label)", systemImage: "square.stack.3d.up")
-                            }
-                            .menuStyle(.borderlessButton).fixedSize()
-                        }
-                        Spacer()
-                    }
-                }
+                .padding(18)
             }
-            .padding(18)
-
-            if !item.people.isEmpty {
-                Divider()
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("演员 · \(item.people.count) 位").font(.caption.bold()).foregroundStyle(.secondary)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(alignment: .top, spacing: 14) {
-                            ForEach(item.people) { p in personCard(p) }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-                .padding(.horizontal, 18).padding(.vertical, 12)
-            }
+            .clipped()
+            Divider()
+            footer
         }
-        .frame(width: 760, height: item.people.isEmpty ? 372 : 560)
+        .frame(width: 880, height: 660)
         .background(Color(nsColor: .windowBackgroundColor))
         .task {
             guard versions.isEmpty, let ses = vm.ses else { return }
             versions = await EmbyClient.versions(ses, itemId: item.id)
+        }
+    }
+
+    // MARK: 顶部：背景图 + 海报 + 标题
+
+    private var header: some View {
+        ZStack(alignment: .bottomLeading) {
+            AsyncImage(url: URL(string: backdrop)) { p in
+                if let img = p.image { img.resizable().aspectRatio(contentMode: .fill) }
+                else { LinearGradient(colors: [Color.black.opacity(0.35), Color.black.opacity(0.1)], startPoint: .top, endPoint: .bottom) }
+            }
+            .frame(height: 210).clipped()
+            .overlay(LinearGradient(colors: [.black.opacity(0.05), .black.opacity(0.55)], startPoint: .top, endPoint: .bottom))
+
+            HStack(alignment: .bottom, spacing: 16) {
+                AsyncImage(url: URL(string: item.pic)) { p in
+                    if let img = p.image { img.resizable().aspectRatio(contentMode: .fill) }
+                    else { Color.gray.opacity(0.2) }
+                }
+                .frame(width: 128, height: 186)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.18), lineWidth: 1))
+                .shadow(radius: 8, y: 4)
+
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(item.name).font(.system(size: 24, weight: .bold)).foregroundStyle(.white).lineLimit(2)
+                    if let tag = item.taglines.first, !tag.isEmpty {
+                        Text(tag).font(.callout).italic().foregroundStyle(.white.opacity(0.8)).lineLimit(1)
+                    }
+                    HStack(spacing: 9) {
+                        chipText(item.year)
+                        if item.rating > 0 { chipText(String(format: "★ %.1f", item.rating)) }
+                        chipText(item.officialRating)
+                        chipText(item.runtimeText)
+                        chipText(item.genres.prefix(3).joined(separator: " / "))
+                    }
+                    if !item.studios.isEmpty {
+                        Text(item.studios.prefix(2).joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                    }
+                }
+                .padding(.bottom, 6)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 18).padding(.bottom, 14)
+        }
+        .overlay(alignment: .topTrailing) {
+            Button { dismiss() } label: {
+                Image(systemName: "xmark.circle.fill").font(.title2)
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white.opacity(0.9), .black.opacity(0.35))
+            }
+            .buttonStyle(.plain).padding(12).help("关闭")
+        }
+    }
+
+    private func chipText(_ s: String) -> some View {
+        Group { if !s.isEmpty { Text(s) } }
+            .font(.caption).foregroundStyle(.white.opacity(0.85))
+    }
+
+    // MARK: 简介
+
+    private var overviewBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("简介").font(.caption.bold()).foregroundStyle(.secondary)
+            Text(item.overview.isEmpty ? "暂无简介" : item.overview)
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: 媒体信息
+
+    private var mediaBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("媒体信息").font(.caption.bold()).foregroundStyle(.secondary)
+                if versions.count > 1 {
+                    Menu {
+                        ForEach(Array(versions.enumerated()), id: \.offset) { i, v in
+                            Button { verIndex = i } label: {
+                                if i == verIndex { Label(v.label, systemImage: "checkmark") }
+                                else { Text(v.label) }
+                            }
+                        }
+                    } label: {
+                        Label("版本 \(min(verIndex, versions.count - 1) + 1)/\(versions.count)", systemImage: "square.stack.3d.up")
+                            .font(.caption)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                }
+            }
+
+            if let v = current {
+                VStack(alignment: .leading, spacing: 6) {
+                    infoLine("视频", v.videoLine)
+                    infoLine("文件", [v.container.uppercased(), v.label.components(separatedBy: " · ").last ?? ""]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                    if !v.audios.isEmpty {
+                        infoLine("音轨", "", value: nil)
+                        ForEach(v.audios) { a in
+                            HStack(spacing: 6) {
+                                Image(systemName: "speaker.wave.2").font(.system(size: 10)).foregroundStyle(.secondary)
+                                Text(a.label).font(.caption)
+                                if a.isDefault { Text("默认").font(.system(size: 9)).padding(.horizontal, 4).padding(.vertical, 1).background(Color.accentColor.opacity(0.18), in: Capsule()) }
+                            }
+                            .padding(.leading, 54)
+                        }
+                    }
+                    if !v.subs.isEmpty {
+                        infoLine("字幕", v.subs.map(\.label).joined(separator: " ／ "))
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+            } else {
+                Text("正在读取媒体信息…").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func infoLine(_ key: String, _ value: String, value _: String? = nil) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(key).font(.caption).foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
+            Text(value).font(.caption).textSelection(.enabled)
+        }
+    }
+
+    // MARK: 演职员
+
+    private var peopleBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !directors.isEmpty || !writers.isEmpty {
+                HStack(spacing: 14) {
+                    if !directors.isEmpty {
+                        HStack(spacing: 5) {
+                            Text("导演").font(.caption.bold()).foregroundStyle(.secondary)
+                            Text(directors.map(\.name).joined(separator: "、")).font(.caption)
+                        }
+                    }
+                    if !writers.isEmpty {
+                        HStack(spacing: 5) {
+                            Text("编剧").font(.caption.bold()).foregroundStyle(.secondary)
+                            Text(writers.map(\.name).joined(separator: "、")).font(.caption)
+                        }
+                    }
+                }
+            }
+            if !actors.isEmpty {
+                Text("演员 · \(actors.count) 位").font(.caption.bold()).foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 14) {
+                        ForEach(actors) { p in personCard(p) }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
         }
     }
 
@@ -1320,12 +1533,41 @@ struct EmbyDetailSheet: View {
                 if let i = img.image { i.resizable().aspectRatio(contentMode: .fill) }
                 else { Image(systemName: "person.fill").font(.title2).foregroundStyle(.tertiary) }
             }
-            .frame(width: 68, height: 68)
+            .frame(width: 66, height: 66)
             .background(Color.secondary.opacity(0.12))
             .clipShape(Circle())
 
             Text(p.name).font(.caption).lineLimit(1).frame(width: 76)
             Text(p.roleText).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).frame(width: 76)
         }
+    }
+
+    // MARK: 底部操作
+
+    private var footer: some View {
+        HStack(spacing: 10) {
+            Button {
+                let mid = selectedSource
+                dismiss()
+                vm.play(item, header: server.name, mediaSourceId: mid)
+            } label: {
+                Label(item.progress > 0 ? "从 \(Int(item.progress * 100))% 继续" : "播放", systemImage: "play.fill")
+                    .frame(minWidth: 96)
+            }
+            .buttonStyle(.borderedProminent)
+
+            Button(item.played ? "标记为未看" : "标记为已看") {
+                vm.togglePlayed(item); dismiss()
+            }
+            .buttonStyle(.bordered)
+
+            Spacer()
+
+            if let v = current, !v.path.isEmpty {
+                Text(v.path).font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: 360, alignment: .trailing)
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 12)
     }
 }

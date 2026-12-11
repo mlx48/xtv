@@ -14,6 +14,7 @@ TVBox 客户端，支持 macOS、Windows、Android、Android TV 四个平台。
 | Windows | `xtv-win-x.y.z.zip`（解压后双击 `启动 xtv.bat`） |
 | Android | `xtv-android-x.y.z.apk` |
 | Android TV | `xtv-androidtv-x.y.z.apk`（带 LAUNCHER 与 LEANBACK 双入口） |
+| Docker | `xtv-docker-x.y.z.tar.gz`（镜像包，`docker load` 后用） |
 
 Android 两个包是 debug 签名，安装时需允许未知来源。
 
@@ -33,6 +34,15 @@ Android 两个包是 debug 签名，安装时需允许未知来源。
 
 ## 使用
 
+**Docker（网页版）**：下载 `xtv-docker-x.y.z.tar.gz` 后
+
+```bash
+docker load -i xtv-docker-x.y.z.tar.gz
+docker run -d --name xtv-web -p 8080:8080 -v xtv-data:/data xtv-web:x.y.z
+```
+
+浏览器打开 `http://<宿主机IP>:8080`。镜像自带解析引擎与 JRE，源列表与设置存在 `xtv-data` 卷。仓库里的 `docker-compose.yml` 也可以直接 `docker compose up -d --build` 本地构建。
+
 **导入配置**：首次启动只有一个输入框，粘贴 TVBox 配置 json 地址，或选择本地文件。
 
 **配置中心**：「设置 → 网盘 → 配置中心」读写爬虫自己的参数（`Wex_quark_cookie`、`Wex_pan115_cookie` 等）。只对认这套参数的站点有效；需要服务器地址的 DIY / 网盘类采集站，桌面端暂不支持。
@@ -44,6 +54,13 @@ Android 两个包是 debug 签名，安装时需允许未知来源。
 **弹幕**：程序不内置弹幕源，也不附带任何接口地址，需要自己准备弹幕 API（含 token），在「设置 → 配置源 → 弹幕 API」里填入。留空则不出弹幕。
 
 ## 更新记录
+
+**0.0.9**
+
+- Emby 详情页重做：背景图 + 海报、评分分级时长类型、完整简介
+- Emby 详情页新增媒体信息：分辨率、编码、帧率、码率、容器、文件大小、逐条音轨（编码/声道/语言/码率/默认标记）、字幕列表
+- 演职员拆成导演、编剧、演员三部分，演员横滑带角色名
+- 新增 Docker 网页版镜像
 
 **0.0.8**
 
