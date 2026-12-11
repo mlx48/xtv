@@ -93,9 +93,9 @@ object LanControl {
                         val s = a.hostAddress ?: continue
                         // 常见家用网段排前面，方便扫码时拿到对的那张网卡
                         val rank = when {
-                            s.startsWith("192.168.") -> 0
-                            s.startsWith("10.") -> 1
-                            s.startsWith("172.") -> 2
+                            s.startsWith("192.168" + ".") -> 0
+                            s.startsWith("10" + ".") -> 1
+                            s.startsWith("172" + ".") -> 2
                             else -> 3
                         }
                         cands += rank to s

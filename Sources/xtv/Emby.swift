@@ -814,7 +814,8 @@ final class EmbyVM: ObservableObject {
     func searchGlobal(_ q: String) async -> [EmbyItem] {
         let t = q.trimmingCharacters(in: .whitespaces)
         guard !t.isEmpty else { return [] }
-        let r = try? await EmbyClient.query(sesSession, parentId: lib?.id, types: "Movie,Series", search: t)
+        // 搜索是全局的：不带 ParentId，避免在某个媒体库内搜索时结果被限定成 0 条
+        let r = try? await EmbyClient.query(sesSession, parentId: nil, types: "Movie,Series", search: t)
         return r?.items ?? []
     }
 
