@@ -1,7 +1,7 @@
 import Foundation
 
 // MARK: - 弹幕 API 客户端（LogVar 类弹幕服务）
-// 用法：填 API 基础地址（含 token），如 https://bwm.cc.cd/dm
+// 用法：在设置里填自己的弹幕 API 基础地址（含 token）
 // 流程：POST /{token}/api/v2/match（fileName=片名）→ episodeId
 //       GET  /{token}/api/v2/comment/{episodeId}?format=xml → 弹幕 XML
 //       XML 转 ass → mpv --sub-file 叠加显示
