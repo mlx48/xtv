@@ -61,6 +61,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.dmBase).setOnClickListener { askDanmakuBase() }
         findViewById<Button>(R.id.remoteBtn).setOnClickListener { askRemote() }
         findViewById<Button>(R.id.searchBtn).setOnClickListener { doSearch() }
+        findViewById<Button>(R.id.lanBtn).setOnClickListener {
+            startActivity(Intent(this, RemoteControlActivity::class.java))
+        }
 
         spinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) {
@@ -71,6 +74,22 @@ class MainActivity : AppCompatActivity() {
 
         if (Store.sources(this).isEmpty()) empty.text = "还没有源：点右上角「＋源」粘贴 TVBox 配置地址"
         loadSites()
+
+        // 手机遥控：手机推来的片名落到搜索框里直接搜
+        LanControl.start(this)
+        LanControl.onSearch = { t -> runOnUiThread { pushSearch(t) } }
+        intent.getStringExtra("pushSearch")?.let { pushSearch(it) }
+    }
+
+    private fun pushSearch(text: String) {
+        search.setText(text)
+        doSearch()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra("pushSearch")?.let { pushSearch(it) }
     }
 
     private fun askSource() {

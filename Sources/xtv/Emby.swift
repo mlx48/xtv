@@ -155,7 +155,8 @@ struct EmbyVersion: Identifiable, Hashable {
     var width: Int = 0
     var videoCodec: String = ""
     var videoProfile: String = ""
-    var hdr: String = ""            // HDR10 / HLG / Dolby Vision / ""
+    var hdr: String = ""            // 杜比视界 / HDR10+ / HDR10 / HLG / ""
+    var dvProfile: String = ""      // 杜比视界 profile，如 5 / 7.6 / 8.1
     var frameRate: Double = 0
     var audios: [EmbyAudio] = []
     var subs: [EmbySub] = []
@@ -176,7 +177,9 @@ struct EmbyVersion: Identifiable, Hashable {
         if !videoProfile.isEmpty, videoProfile.lowercased() != "main 10", videoProfile.lowercased() != "main" {
             p.append(videoProfile)
         }
-        if !hdr.isEmpty { p.append(hdr) }
+        if !hdr.isEmpty {
+            p.append(hdr == "杜比视界" && !dvProfile.isEmpty ? "杜比视界 P\(dvProfile)" : hdr)
+        }
         if frameRate > 0 { p.append(String(format: "%.3f fps", frameRate)) }
         if bitrate > 0 { p.append(bitrate >= 1_000_000 ? "\(bitrate / 1_000_000) Mbps" : "\(bitrate / 1000) kbps") }
         return p.joined(separator: " · ")
@@ -459,6 +462,7 @@ enum EmbyClient {
                     v.videoCodec = st["Codec"] as? String ?? ""
                     v.videoProfile = st["Profile"] as? String ?? ""
                     v.hdr = hdrText(st)
+                    v.dvProfile = dvProfileText(st)
                     if let fr = (st["RealFrameRate"] as? NSNumber)?.doubleValue ?? (st["FrameRate"] as? NSNumber)?.doubleValue {
                         v.frameRate = fr
                     }
@@ -484,15 +488,49 @@ enum EmbyClient {
         }
     }
 
-    /// 动态范围：优先 VideoRangeType（Dolby Vision / HDR10 / HLG），退回 VideoRange
+    /// 动态范围：VideoRangeType / VideoRange / ExtendedVideoType 三处都认（不同服务端版本给的不一样）
     static func hdrText(_ st: [String: Any]) -> String {
         let t = (st["VideoRangeType"] as? String ?? "").uppercased()
-        if t.contains("DOLBYVISION") || t.contains("DOVI") { return "Dolby Vision" }
-        if t.contains("HDR10PLUS") || t.contains("HDR10+") { return "HDR10+" }
-        if t.contains("HDR10") { return "HDR10" }
-        if t.contains("HLG") { return "HLG" }
         let r = (st["VideoRange"] as? String ?? "").uppercased()
+        let e = (st["ExtendedVideoType"] as? String ?? "").uppercased()
+        if t.contains("DOLBYVISION") || t.contains("DOVI") || r.contains("DOLBYVISION") || r.contains("DOVI") || e.contains("DOLBYVISION") {
+            return "杜比视界"
+        }
+        if t.contains("HDR10PLUS") || t.contains("HDR10+") { return "HDR10+" }
+        if t.contains("HDR10") || r.contains("HDR10") { return "HDR10" }
+        if t.contains("HLG") || r.contains("HLG") { return "HLG" }
         if r == "HDR" { return "HDR" }
+        return ""
+    }
+
+    /// 杜比视界 profile：优先 ExtendedVideoSubType（DoviProfile5 / DoviProfile76）、
+    /// 再退回 ExtendedVideoSubTypeDescription（「Profile 7.6 (Bluray)」），
+    /// 都没有就按 VideoRangeType 的兼容层猜：DOVI=5、DOVIWithHDR10=8.1、DOVIWithHLG=8.4
+    static func dvProfileText(_ st: [String: Any]) -> String {
+        let desc = st["ExtendedVideoSubTypeDescription"] as? String ?? ""
+        if let r = desc.range(of: "Profile ") {
+            let tail = desc[r.upperBound...]
+            let num = tail.prefix { $0.isNumber || $0 == "." }
+            if !num.isEmpty { return String(num) }
+        }
+        let sub = (st["ExtendedVideoSubType"] as? String ?? "").uppercased()
+        if sub.contains("DOVIPROFILE") {
+            let raw = sub.replacingOccurrences(of: "DOVIPROFILE", with: "")
+                .filter { $0.isNumber }
+            // Emby 把 7.6 / 8.1 / 8.4 打包成 76 / 81 / 84
+            switch raw {
+            case "76": return "7.6"
+            case "81": return "8.1"
+            case "84": return "8.4"
+            default: if !raw.isEmpty { return raw }
+            }
+        }
+        let t = (st["VideoRangeType"] as? String ?? "").uppercased()
+        if t.contains("DOVIWITHHDR10") { return "8.1" }
+        if t.contains("DOVIWITHHLG") { return "8.4" }
+        if t.contains("DOLBYVISION") || t.contains("DOVI") { return "5" }
+        let r = (st["VideoRange"] as? String ?? "").uppercased()
+        if r.contains("DOLBYVISION") || r.contains("DOVI") { return "5" }
         return ""
     }
 
@@ -1401,6 +1439,7 @@ struct EmbyDetailSheet: View {
                         chipText(item.runtimeText)
                         chipText(item.genres.prefix(3).joined(separator: " / "))
                     }
+                    formatBadges
                     if !item.studios.isEmpty {
                         Text(item.studios.prefix(2).joined(separator: " · "))
                             .font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
@@ -1419,6 +1458,33 @@ struct EmbyDetailSheet: View {
             }
             .buttonStyle(.plain).padding(12).help("关闭")
         }
+    }
+
+    /// 画质徽章：杜比视界 / HDR10 / Atmos / 4K，一眼看到这条片源点亮了什么
+    @ViewBuilder private var formatBadges: some View {
+        if let v = current, !v.hdr.isEmpty || v.height >= 2000 || v.audios.contains(where: { ($0.title + $0.profile).lowercased().contains("atmos") }) {
+            HStack(spacing: 6) {
+                if v.hdr == "杜比视界" {
+                    badge("杜比视界" + (v.dvProfile.isEmpty ? "" : " P\(v.dvProfile)"), tint: Color(red: 0.62, green: 0.48, blue: 0.12))
+                } else if !v.hdr.isEmpty {
+                    badge(v.hdr, tint: .white.opacity(0.22))
+                }
+                if v.height >= 2000 { badge("4K", tint: .white.opacity(0.16)) }
+                if v.audios.contains(where: { ($0.title + $0.profile).lowercased().contains("atmos") }) {
+                    badge("Atmos", tint: .white.opacity(0.16))
+                }
+            }
+            .padding(.top, 1)
+        }
+    }
+
+    private func badge(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7).padding(.vertical, 2.5)
+            .background(tint, in: Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
     }
 
     private func chipText(_ s: String) -> some View {

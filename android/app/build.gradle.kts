@@ -11,8 +11,8 @@ android {
         applicationId = "com.mlx48.xtv"
         minSdk = 23
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.0.9"
+        versionCode = 10
+        versionName = "0.0.10"
     }
 
     flavorDimensions += "target"
@@ -54,4 +54,5 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
+    implementation("com.google.zxing:core:3.5.3")
 }

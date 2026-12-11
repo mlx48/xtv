@@ -62,6 +62,11 @@ class PlayerActivity : AppCompatActivity() {
             dmBtn.text = if (dmView.dmOn) "弹幕" else "弹幕关"
         }
 
+        if (intent.getBooleanExtra("direct", false)) {
+            startPlay(epUrl)
+            return
+        }
+
         val site = Store.site
         val cfg = Store.config
         if (site == null || cfg == null) {

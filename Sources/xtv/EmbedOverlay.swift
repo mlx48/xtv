@@ -138,6 +138,7 @@ struct EmbedOverlayView: View {
                 pill("收起", icon: "xmark", active: false) { PlayerWindow.shared.closePanels() }
             }
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func pill(_ title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -191,6 +192,8 @@ private final class ClearView: NSView {
 }
 
 final class EmbedOverlayController {
+    /// 活着的面板：新建时先把旧的收掉，避免全屏里出现两套胶囊条
+    private static var live: [EmbedOverlayController] = []
     let state = EmbedOverlayState()
     private let panel: OverlayPanel
     private let hosting: NSHostingView<EmbedOverlayView>
@@ -217,8 +220,10 @@ final class EmbedOverlayController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         holder.wantsLayer = true
         holder.layer?.backgroundColor = NSColor.clear.cgColor
+        holder.layer?.isOpaque = false
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.layer?.isOpaque = false
         holder.addSubview(hosting)
         closeButton.isBordered = false
         closeButton.bezelStyle = .regularSquare
@@ -235,13 +240,15 @@ final class EmbedOverlayController {
         panel.isOpaque = false
         state.onResize = { [weak self] size in self?.layout(size) }
         state.onChromeChange = { [weak self] in self?.chromeChanged() }
+        for other in Self.live where other !== self { other.forceHide() }
+        Self.live.append(self)
         layout(state.panel.size)
         if let w = owner {
             w.addChildWindow(panel, ordered: .above)
             for name in [NSWindow.didResizeNotification, NSWindow.didMoveNotification, NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
                 NotificationCenter.default.addObserver(forName: name, object: w, queue: .main) { [weak self] _ in
                     guard let self else { return }
-                    MainActor.assumeIsolated { self.layout(self.state.panel.size) }
+                    MainActor.assumeIsolated { self.relayoutAfterChrome() }
                 }
             }
         }
@@ -300,6 +307,18 @@ final class EmbedOverlayController {
 
     @objc private func closeTapped() { forceHide() }
 
+    /// 进出全屏时窗口坐标系会整体换一套，旧帧会留成一块黑底残影；
+    /// 这里先撤掉面板再按新坐标系放回去。
+    private func relayoutAfterChrome() {
+        let wasVisible = panel.isVisible
+        panel.orderOut(nil)
+        layout(state.panel.size)
+        if wasVisible || state.panel != .none || state.barVisible {
+            panel.orderFront(nil)
+            hosting.needsDisplay = true
+        }
+    }
+
     /// 左上角对齐播放窗口：窗口移动/缩放都贴左上
     func layout(_ size: NSSize) {
         guard let w = owner else { return }
@@ -311,12 +330,14 @@ final class EmbedOverlayController {
         let f = w.frame
         let h = min(base.height + barH, max(60, f.height - pad * 2))
         let wd = min(base.width, max(120, f.width - pad * 2))
-        // 顶部再让出播放窗口标题栏的高度，胶囊条不压在红绿灯上
-        panel.setFrame(NSRect(x: f.minX + pad, y: f.maxY - pad - 34 - h, width: wd, height: h), display: true)
+        // 顶部再让出播放窗口标题栏的高度，胶囊条不压在红绿灯上；全屏没有标题栏，就贴 12pt
+        let barAllowance: CGFloat = w.styleMask.contains(.fullScreen) ? 0 : 34
+        panel.setFrame(NSRect(x: f.minX + pad, y: f.maxY - pad - barAllowance - h, width: wd, height: h), display: true)
         hosting.frame = NSRect(x: 0, y: 0, width: wd, height: h)
         holder.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView?.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView?.layer?.isOpaque = false
         panel.backgroundColor = .clear
         panel.isOpaque = false
         // 面板头部右上角放 ×（SwiftUI 内容顶部偏移 44 的胶囊条 + 8 间距 + 12 内边距）

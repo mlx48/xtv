@@ -5,24 +5,30 @@
     android:orientation="vertical"
     android:background="#0F1115">
 
-    <LinearLayout
+    <HorizontalScrollView
         android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:scrollbars="none"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp">
+
+    <LinearLayout
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:padding="8dp">
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp">
 
         <Spinner
             android:id="@+id/siteSpinner"
-            android:layout_width="0dp"
-            android:layout_height="40dp"
-            android:layout_weight="1.1" />
+            android:layout_width="110dp"
+            android:layout_height="40dp" />
 
         <EditText
             android:id="@+id/search"
-            android:layout_width="0dp"
+            android:layout_width="190dp"
             android:layout_height="40dp"
-            android:layout_weight="1"
             android:hint="片名"
             android:textColor="#E8EBF0"
             android:textColorHint="#8D94A3"
@@ -55,12 +61,20 @@
             android:textSize="12sp" />
 
         <Button
+            android:id="@+id/lanBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:text="手机"
+            android:textSize="12sp" />
+
+        <Button
             android:id="@+id/dmBase"
             android:layout_width="wrap_content"
             android:layout_height="40dp"
             android:text="弹幕"
             android:textSize="12sp" />
     </LinearLayout>
+    </HorizontalScrollView>
 
     <HorizontalScrollView
         android:layout_width="match_parent"

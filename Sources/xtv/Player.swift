@@ -134,7 +134,7 @@ final class MPVEngine {
         (try? String(contentsOfFile: Self.logPath, encoding: .utf8))?.contains("Exiting... (End of file)") ?? false
     }
     private(set) var lastURL: String = ""
-    private static var _doviCache: (url: String, dovi: Bool)?
+    private static var _doviCache: (url: String, dovi: Bool, profile: String)?
     var onExit: ((Int32, String) -> Void)?
     /// mpv 自己的日志，出问题时能查到真实原因
     static var logPath: String {
@@ -377,7 +377,8 @@ final class MPVEngine {
             let peak = v["sig-peak"] as? Double ?? 0
             if gamma == "pq" && prim.contains("2020") {
                 if Self.doviDetected() {
-                    info.hdr = "杜比视界 DV (PQ)"
+                    let pf = Self.doviProfile()
+                    info.hdr = pf.isEmpty ? "杜比视界 DV (PQ)" : "杜比视界 P\(pf)（DV）"
                 } else {
                     info.hdr = peak > 0 ? "HDR10 · \(Int(peak))nit" : "HDR10"
                 }
@@ -392,12 +393,30 @@ final class MPVEngine {
 
     /// 从 mpv 日志检测是否在解杜比视界 RPU（按当前 URL 缓存，避免每秒读文件）
     static func doviDetected() -> Bool {
+        scanDovi().dovi
+    }
+
+    /// 杜比视界 profile（5 / 7.6 / 8.1 …）：从 libavcodec 打的
+    /// 「DOVI configuration record: version: 1.0, profile: 7, level: 6, rpu: 1, el: 1」里捞
+    static func doviProfile() -> String { scanDovi().profile }
+
+    private static func scanDovi() -> (dovi: Bool, profile: String) {
         let url = shared.lastURL
-        if let c = _doviCache, c.url == url { return c.dovi }
+        if let c = _doviCache, c.url == url { return (c.dovi, c.profile) }
         let log = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
-        let dovi = log.lowercased().contains("dovi") || log.lowercased().contains("dolby vision")
-        _doviCache = (url, dovi)
-        return dovi
+        let low = log.lowercased()
+        let dovi = low.contains("dovi") || low.contains("dolby vision")
+        var profile = ""
+        if dovi,
+           let r = low.range(of: "profile:") {
+            let tail = low[r.upperBound...]
+            let num = tail.drop { $0 == " " }.prefix { $0.isNumber || $0 == "." }
+            profile = String(num)
+        }
+        // profile 7 的双层（el=1）在盘上是 7.6，和 Emby 的标注对齐
+        if profile == "7", low.contains("el: 1") { profile = "7.6" }
+        _doviCache = (url, dovi, profile)
+        return (dovi, profile)
     }
 
     /// 向 mpv 的 IPC socket 发任意命令（如 sub-add 加载弹幕）。
