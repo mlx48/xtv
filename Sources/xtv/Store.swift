@@ -35,6 +35,8 @@ final class AppStore: ObservableObject {
 
     // 聚合搜索（借鉴 LibreTV：全站并行、逐站出结果、同名合并）
     @Published var aggActive = false
+    /// 侧栏「观看历史」按钮选中时，右栏显示海报墙
+    @Published var showHistory = false
     @Published var aggGroups: [AggGroup] = []
     @Published var aggDone = 0
     @Published var aggTotal = 0
@@ -160,7 +162,16 @@ final class AppStore: ObservableObject {
 
     // MARK: - 站点内容
 
+    func openHistory() {
+        showHistory = true
+        aggActive = false
+        selectedEmby = nil
+        selectedLiveSource = nil
+        selectedSite = nil
+    }
+
     func select(site: Site) async {
+        showHistory = false
         selectedSite = site
         selectedLiveSource = nil
         selectedEmby = nil
@@ -524,6 +535,7 @@ final class AppStore: ObservableObject {
     }
 
     func select(liveSource: LiveSource) async {
+        showHistory = false
         selectedLiveSource = liveSource
         selectedSite = nil
         selectedEmby = nil
@@ -543,6 +555,7 @@ final class AppStore: ObservableObject {
     }
 
     func select(emby: EmbyServer) {
+        showHistory = false
         selectedEmby = emby
         selectedSite = nil
         selectedLiveSource = nil

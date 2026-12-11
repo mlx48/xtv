@@ -218,11 +218,8 @@ struct LibraryView: View {
                     if let s = EmbyStore.shared.servers.first(where: { $0.id.uuidString == id }) {
                         store.select(emby: s)
                     }
-                } else if key.hasPrefix("hist:") {
-                    let id = String(key.dropFirst(5))
-                    if let h = store.history.first(where: { $0.id == id }) {
-                        Task { await store.resume(h) }
-                    }
+                } else if key == "history" {
+                    store.openHistory()
                 } else if key.hasPrefix("live:") {
                     let id = String(key.dropFirst(5))
                     if let live = store.allLives.first(where: { $0.id == id }) {
@@ -237,21 +234,11 @@ struct LibraryView: View {
 
     var sidebar: some View {
         List(selection: selection) {
-            if !store.history.isEmpty {
-                Section("观看历史") {
-                    ForEach(store.history.prefix(12)) { h in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(h.vodName).font(.system(size: 12)).lineLimit(1)
-                            Text(h.epName + (h.duration > 0 ? " · 看到 \(Int(h.pos * 100 / max(h.duration, 1)))%" : ""))
-                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        .contentShape(Rectangle())
-                        .tag("hist:" + h.id)
-                        .contextMenu {
-                            Button("删除这条记录") { store.removeHistory(h) }
-                        }
-                    }
-                }
+            Section {
+                Label("观看历史", systemImage: "clock.arrow.circlepath")
+                    .badge(store.history.count)
+                    .contentShape(Rectangle())
+                    .tag("history")
             }
             if !store.allLives.isEmpty {
                 Section("直播") {
@@ -291,7 +278,9 @@ struct LibraryView: View {
 
     @ViewBuilder
     var detail: some View {
-        if store.aggActive {
+        if store.showHistory {
+            HistoryView()
+        } else if store.aggActive {
             AggSearchView()
         } else if let e = store.selectedEmby {
             EmbyView(server: e).id(e.id)
@@ -482,6 +471,109 @@ struct SiteView: View {
             }
         }
         .navigationTitle(site.name)
+    }
+}
+
+// MARK: - 观看历史（侧栏点进来，海报墙）
+
+struct HistoryView: View {
+    @EnvironmentObject var store: AppStore
+    @AppStorage(SettingsKey.cardSize) private var cardSize = "normal"
+
+    private var gridMin: CGFloat {
+        switch cardSize {
+        case "compact": return 120
+        case "large": return 200
+        default: return 152
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: gridMin), spacing: 16)],
+                      alignment: .leading, spacing: 18) {
+                ForEach(store.history) { h in
+                    card(h)
+                }
+            }
+            .padding(16)
+        }
+        .navigationTitle("观看历史")
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Button("清空历史") { store.history.removeAll(); HistoryEntry.save([]) }
+                    .disabled(store.history.isEmpty)
+            }
+        }
+        .overlay {
+            if store.history.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 38)).foregroundStyle(.secondary)
+                    Text("还没有观看记录").foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    /// 集名常被拼成「[16.1GB]xxx.mkv【S …】」，只保留能读的部分
+    private func subtitle(_ h: HistoryEntry) -> String {
+        var ep = h.epName
+        if let r = ep.range(of: "【") { ep = String(ep[..<r.lowerBound]) }
+        for ext in [".mp4", ".mkv", ".ts", ".m3u8"] where ep.lowercased().hasSuffix(ext) {
+            ep = String(ep.dropLast(ext.count))
+        }
+        ep = ep.trimmingCharacters(in: .whitespaces)
+        if ep.hasPrefix("[") { ep = "" }   // 纯文件名，没什么信息量
+        let pct = h.duration > 0 ? "看到 \(Int(h.pos * 100 / max(h.duration, 1)))%" : ""
+        return [ep, pct].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func card(_ h: HistoryEntry) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottom) {
+                AsyncImage(url: URL(string: h.pic)) { phase in
+                    switch phase {
+                    case .success(let img): img.resizable().aspectRatio(contentMode: .fill)
+                    default:
+                        Rectangle().fill(Color.gray.opacity(0.15))
+                            .overlay(Image(systemName: "film").foregroundStyle(.secondary))
+                    }
+                }
+                .frame(height: gridMin * 1.42)
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(alignment: .center) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 34))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .shadow(radius: 4)
+                        .opacity(0.9)
+                }
+
+                if h.duration > 0 {
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.25))
+                            Capsule().fill(Color.accentColor)
+                                .frame(width: g.size.width * min(max(h.pos / h.duration, 0), 1))
+                        }
+                    }
+                    .frame(height: 3)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 6)
+                }
+            }
+
+            Text(h.vodName).font(.callout).lineLimit(1)
+            Text(subtitle(h)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { Task { await store.resume(h) } }
+        .contextMenu {
+            Button("继续播放") { Task { await store.resume(h) } }
+            Button("删除这条记录") { store.removeHistory(h) }
+        }
+        .help(h.vodName + " · " + h.epName)
     }
 }
 
