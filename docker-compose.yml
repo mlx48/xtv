@@ -1,6 +1,6 @@
 services:
   xtv:
-    image: xtv-web:0.0.9
+    image: ghcr.io/mlx48/xtv-web:0.0.9
     build: .
     container_name: xtv-web
     ports:

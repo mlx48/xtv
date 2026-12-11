@@ -14,7 +14,7 @@ TVBox 客户端，支持 macOS、Windows、Android、Android TV 四个平台。
 | Windows | `xtv-win-x.y.z.zip`（解压后双击 `启动 xtv.bat`） |
 | Android | `xtv-android-x.y.z.apk` |
 | Android TV | `xtv-androidtv-x.y.z.apk`（带 LAUNCHER 与 LEANBACK 双入口） |
-| Docker | `xtv-docker-x.y.z.tar.gz`（镜像包，`docker load` 后用） |
+| Docker | `docker pull ghcr.io/mlx48/xtv-web:x.y.z`（离线包：`xtv-docker-x.y.z.tar.gz`） |
 
 Android 两个包是 debug 签名，安装时需允许未知来源。
 
@@ -34,14 +34,13 @@ Android 两个包是 debug 签名，安装时需允许未知来源。
 
 ## 使用
 
-**Docker（网页版）**：下载 `xtv-docker-x.y.z.tar.gz` 后
+**Docker（网页版）**：
 
 ```bash
-docker load -i xtv-docker-x.y.z.tar.gz
-docker run -d --name xtv-web -p 8080:8080 -v xtv-data:/data xtv-web:x.y.z
+docker run -d --name xtv-web -p 8080:8080 -v xtv-data:/data ghcr.io/mlx48/xtv-web:0.0.9
 ```
 
-浏览器打开 `http://<宿主机IP>:8080`。镜像自带解析引擎与 JRE，源列表与设置存在 `xtv-data` 卷。仓库里的 `docker-compose.yml` 也可以直接 `docker compose up -d --build` 本地构建。
+浏览器打开 `http://<宿主机IP>:8080`。镜像自带解析引擎与 JRE，源列表与设置存在 `xtv-data` 卷。不想联网拉镜像就用 Release 里的 `xtv-docker-x.y.z.tar.gz`（`docker load -i` 后同样跑），仓库里也可以 `docker compose up -d --build` 本地构建。
 
 **导入配置**：首次启动只有一个输入框，粘贴 TVBox 配置 json 地址，或选择本地文件。
 
