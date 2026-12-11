@@ -26,6 +26,8 @@ final class EmbedOverlayState: ObservableObject {
     @Published var panel: EmbedPanel = .none
     /// 顶部胶囊条是否露出：鼠标动一下出现，静置几秒自动收（移动端是点一下出现）
     @Published var barVisible = false
+    /// 顶部条露出时一起显示片名（鼠标晃动即可看到当前在看什么）
+    @Published var title = ""
     @Published var danmakuHidden = UserDefaults.standard.object(forKey: "xtv.dmHidden") as? Bool ?? false
 
     var onResize: ((NSSize) -> Void)?
@@ -77,7 +79,10 @@ struct EmbedOverlayView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if state.barVisible {
-                pillBar
+                VStack(alignment: .leading, spacing: 6) {
+                    if !state.title.isEmpty { titleLabel }
+                    pillBar
+                }
             }
 
             if state.panel != .none {
@@ -94,6 +99,32 @@ struct EmbedOverlayView: View {
             if over { state.wake() }
             state.onChromeChange?()
         }
+    }
+
+    /// 片名后面常被拼上文件名（· [16.1GB]xxx.mkv【S …】），这里只留人能读的部分
+    private var displayTitle: String {
+        var t = state.title
+        if let r = t.range(of: "【") { t = String(t[..<r.lowerBound]) }
+        if let r = t.range(of: " · [") { t = String(t[..<r.lowerBound]) }
+        for ext in [".mp4", ".mkv", ".ts", ".m3u8", ".flv"] where t.lowercased().hasSuffix(ext) {
+            t = String(t.dropLast(ext.count))
+        }
+        return t.trimmingCharacters(in: .whitespaces)
+    }
+
+    private var titleLabel: some View {
+        Text(displayTitle)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: 360, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(Color.black.opacity(0.5), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+            .allowsHitTesting(false)
     }
 
     private var pillBar: some View {
@@ -274,7 +305,8 @@ final class EmbedOverlayController {
         guard let w = owner else { return }
         let pad: CGFloat = 12
         // 胶囊条状态下没有面板内容，宽度按胶囊条实际宽度给，避免被算成 0
-        let barH: CGFloat = state.barVisible ? 44 : 4
+        // 胶囊条 + 上方片名两行：片名为空时按一行算
+        let barH: CGFloat = state.barVisible ? (state.title.isEmpty ? 44 : 78) : 4
         let base = state.panel == .none ? NSSize(width: 380, height: 0) : size
         let f = w.frame
         let h = min(base.height + barH, max(60, f.height - pad * 2))

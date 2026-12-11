@@ -73,12 +73,29 @@ final class CloudWeb {
 
 struct WebViewBox: NSViewRepresentable {
     let url: URL
+
+    final class Coord {
+        var loaded: URL?
+    }
+
+    func makeCoordinator() -> Coord { Coord() }
+
     func makeNSView(context: Context) -> WKWebView {
         let w = CloudWeb.shared.webView
-        w.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
+        load(w, context: context)
         return w
     }
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
+
+    // 复用同一个 WKWebView 实例，切换网盘时必须自己重新 load，否则页面还停在上一家
+    func updateNSView(_ nsView: WKWebView, context: Context) {
+        guard context.coordinator.loaded != url else { return }
+        load(nsView, context: context)
+    }
+
+    private func load(_ w: WKWebView, context: Context) {
+        context.coordinator.loaded = url
+        w.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
+    }
 }
 
 // MARK: - 登录窗口
@@ -89,6 +106,10 @@ struct CloudLoginView: View {
     @State private var manual = ""
     @State private var status = "在下方网页里登录，登录完点「提取 Cookie」"
     @State private var working = false
+
+    init(site: CloudSite = .quark) {
+        _site = State(initialValue: site)
+    }
 
     var body: some View {
         VStack(spacing: 10) {

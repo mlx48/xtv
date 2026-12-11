@@ -25,6 +25,10 @@ final class AppStore: ObservableObject {
     @Published var busy = false
     @Published var statusMessage = ""
     @Published var errorMessage: String?
+    /// 报错里点名缺哪个网盘 Cookie 时，弹窗多给一颗「去登录」按钮
+    @Published var pendingCloud: CloudSite?
+    /// 点了「去登录」要拉起的网盘登录窗口
+    @Published var openCloudLogin: CloudSite?
     @Published var detailVod: Vod?
     @Published var page = 1
     @Published var sidecarReady = false
@@ -177,6 +181,7 @@ final class AppStore: ObservableObject {
         } catch {
             let why = Self.friendly(error, site: site)
             errorMessage = "\(site.name) 加载失败：\(why)"
+            pendingCloud = Self.missingCloudCookie(why)
             LogStore.shared.error("加载", site.name, why)
         }
     }
@@ -192,8 +197,12 @@ final class AppStore: ObservableObject {
         if api.contains("alist") || api.contains("webdav") || api.contains("diyvod") || api.contains("panconfig") || api.contains("mypan") {
             return "这个「\(site?.name ?? "该站")」是 DIY/网盘类采集站，需要先在配置中心填服务器信息，桌面端暂不支持。"
         }
+        // 点名缺哪家网盘 Cookie：先把这一句说清楚，别再拿「配置中心」糊人
+        if let cloud = missingCloudCookie(msg) {
+            return "缺\(cloud.name)网盘 Cookie，这部片的线路要从\(cloud.name)网盘取文件。\n点下面的「去登录\(cloud.name)网盘」，在弹出的网页里登录后按「提取 Cookie」，再回来重新播放。\n引擎原文：\(msg)"
+        }
         if msg.contains("配置中心") || msg.contains("还没有配置") || msg.contains("远程配置未初始化") || msg.contains("DiyVod") || msg.contains("AppV7") {
-            return "这个站点需要额外的站点参数（配置中心）才能用。\n引擎原文：\(msg)\n\n网盘 Cookie 和站点参数是两回事：Cookie 在「设置 → 网盘」配，站点参数在「设置 → 配置中心」配。"
+            return "这个站点需要额外的站点参数（配置中心）才能用。\n引擎原文：\(msg)"
         }
         if msg.contains("Cookie") || msg.contains("cookie") || msg.contains("登录") {
             return msg + "\n\n（到「设置 → 网盘」里登录对应网盘，再回到这里点播放）"
@@ -205,6 +214,17 @@ final class AppStore: ObservableObject {
             return "该站的爬虫依赖安卓 native 库，桌面环境下无法加载。"
         }
         return msg
+    }
+
+    /// 引擎报错里点得出「缺哪家网盘的 Cookie」就返回那一家，认不出返回 nil
+    static func missingCloudCookie(_ text: String) -> CloudSite? {
+        let m = text.lowercased()
+        guard m.contains("cookie") || m.contains("登录") else { return nil }
+        if m.contains("baidu") || m.contains("百度") { return .baidu }
+        if m.contains("quark") || m.contains("夸克") { return .quark }
+        if m.contains("ucpan") || m.contains("drive.uc") || m.contains("uc网盘") { return .uc }
+        if m.contains("115") { return .pan115 }
+        return nil
     }
 
     func loadHome(site: Site) async throws -> HomeResult {
@@ -418,6 +438,7 @@ final class AppStore: ObservableObject {
         errorMessage = order.count > 1
             ? "这部片的 \(order.count) 条线路都试过了，都播不了。\n最后一条的原因：\(lastReason)"
             : "播放失败：\(lastReason)"
+        pendingCloud = Self.missingCloudCookie(errorMessage ?? "")
         LogStore.shared.error("播放", selectedSite?.name ?? "", "\(vod.name)：\(lastReason)")
     }
 
@@ -451,7 +472,9 @@ final class AppStore: ObservableObject {
             player.open(url: t.url, headers: t.headers)
             statusMessage = "已交给 \(player.name) 播放"
         } catch {
-            errorMessage = "取播放地址失败：\(Self.friendly(error))"
+            let why = Self.friendly(error)
+            errorMessage = "取播放地址失败：\(why)"
+            pendingCloud = Self.missingCloudCookie(why)
         }
     }
 
@@ -464,7 +487,9 @@ final class AppStore: ObservableObject {
             NSPasteboard.general.setString(t.url, forType: .string)
             statusMessage = "播放地址已复制"
         } catch {
-            errorMessage = "取播放地址失败：\(Self.friendly(error))"
+            let why = Self.friendly(error)
+            errorMessage = "取播放地址失败：\(why)"
+            pendingCloud = Self.missingCloudCookie(why)
         }
     }
 

@@ -937,6 +937,7 @@ final class PlayerWindow: NSObject, NSWindowDelegate {
         w.contentView = host
         // 浮层只覆盖自己那块矩形，不铺满画面（Monica：铺满会吞掉播放器鼠标事件）
         embedOverlay = EmbedOverlayController(container: host)
+        embedOverlay?.state.title = currentTitle
         embedOverlay?.state.onDismiss = { [weak self] in
             guard let self, let v = self.embedView else { return }
             self.window?.makeFirstResponder(v)

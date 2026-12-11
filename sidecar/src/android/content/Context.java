@@ -52,6 +52,35 @@ public class Context {
         return out;
     }
     public Object getSystemService(String name) { return null; }
+
+    /** 爬虫常读 ApplicationInfo.metaData 里的授权信息；支持在 appdata/appmeta.properties 里补 */
+    private static android.content.pm.ApplicationInfo APPINFO;
+    public android.content.pm.ApplicationInfo getApplicationInfo() {
+        if (APPINFO != null) return APPINFO;
+        android.content.pm.ApplicationInfo ai = new android.content.pm.ApplicationInfo();
+        ai.packageName = "com.github.catvod.xtv";
+        ai.processName = ai.packageName;
+        ai.sourceDir = BASE.getAbsolutePath();
+        ai.dataDir = BASE.getAbsolutePath();
+        android.os.Bundle md = new android.os.Bundle();
+        File f = new File(BASE, "appmeta.properties");
+        if (f.exists()) {
+            java.util.Properties p = new java.util.Properties();
+            try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+                p.load(in);
+                for (String k : p.stringPropertyNames()) md.putString(k, p.getProperty(k));
+            } catch (java.io.IOException ignore) { }
+        }
+        ai.metaData = md;
+        APPINFO = ai;
+        return ai;
+    }
+
+    public android.content.pm.PackageManager getPackageManager() {
+        if (PKG == null) PKG = new android.content.pm.PackageManager();
+        return PKG;
+    }
+    private static android.content.pm.PackageManager PKG;
     private final android.content.res.AssetManager assets = new android.content.res.AssetManager();
     public android.content.res.AssetManager getAssets() { System.err.println("[ctx] getAssets"); return assets; }
     public android.content.res.Resources getResources() { return null; }

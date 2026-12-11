@@ -162,7 +162,7 @@ enum DanmakuClient {
 
     /// 采集站的 vod.name 经常是「片名 + 剧情简介/画质标签」的拼接串，
     /// 直接拿去匹配命中率很低。这里先洗出干净剧名，再拼 `剧名 SxxEyy`。
-    /// 该弹幕服务（danmu_api）只认这种写法，「第01集」匹配不到；
+    /// 多数弹幕服务只认这种写法，「第01集」匹配不到；
     /// 脏全串放最后，前面的候选命中就不必发它。
     static func candidates(vodName: String, episode: String) -> [String] {
         let raw = vodName.trimmingCharacters(in: .whitespacesAndNewlines)

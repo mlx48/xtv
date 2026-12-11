@@ -93,13 +93,50 @@ public class Main {
             }
         });
 
+        server.createContext("/version", ex -> {
+            respond(ex, "{\"ok\":true,\"build\":\"" + buildStamp() + "\"}");
+        });
+
+        server.createContext("/shutdown", ex -> {
+            respond(ex, "{\"ok\":true}");
+            new Thread(() -> {
+                try { Thread.sleep(150); } catch (Throwable ignore) {}
+                System.exit(0);
+            }).start();
+        });
+
         server.start();
+        applyDefaults();
         System.out.println("xtvd listening on 127.0.0.1:" + port);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try { server.stop(0); } catch (Throwable ignore) {}
         }));
         // 播放代理：爬虫会把地址包成 127.0.0.1:9978/proxy?do=…&url=…
         ProxyServer.start();
+    }
+
+    /**
+     * 桌面端没有 Go 多线程服务，网盘原画走的 thread proxy 必须用 Java 实现。
+     * 只在用户没设过的时候补默认值，不动用户自己的选择。
+     */
+    /** jar 文件的修改时间，用来判断 App 里带的引擎和正在跑的是不是同一份 */
+    static String buildStamp() {
+        try {
+            java.io.File f = new java.io.File(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            return String.valueOf(f.lastModified());
+        } catch (Throwable t) {
+            return "0";
+        }
+    }
+
+    static void applyDefaults() {
+        try {
+            android.content.SharedPreferences sp = android.content.Context.prefs("NewWexFnw_preferences");
+            if (!sp.contains("threadProxyMode")) sp.edit().putString("threadProxyMode", "java").commit();
+            if (!sp.contains("pan.thread_proxy_mode")) sp.edit().putString("pan.thread_proxy_mode", "java").commit();
+        } catch (Throwable t) {
+            System.err.println("[prefs] applyDefaults 失败: " + t);
+        }
     }
 
     static JSONObject readBody(com.sun.net.httpserver.HttpExchange ex) throws Exception {

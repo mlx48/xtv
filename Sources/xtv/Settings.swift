@@ -113,7 +113,7 @@ struct SettingsView: View {
     @State private var newLiveURL = ""
     @State private var prefs: [String: String] = [:]
     @State private var cacheBytes: Int64 = 0
-    @State private var showLogin = false
+    @State private var loginSite: CloudSite?
     @State private var showConfigCenter = false
     @State private var engineOK = false
     @State private var working = false
@@ -175,7 +175,7 @@ struct SettingsView: View {
             }
         }
         .frame(width: 800, height: 620)
-        .sheet(isPresented: $showLogin) { CloudLoginView() }
+        .sheet(item: $loginSite) { s in CloudLoginView(site: s) }
         .sheet(isPresented: $showConfigCenter) { ConfigCenterView() }
         .task { await refresh() }
     }
@@ -275,7 +275,7 @@ struct SettingsView: View {
             }
 
             SGroup("弹幕 API") {
-                SRow("弹幕服务地址", subtitle: "不内置任何源，需自己填 danmu_api 之类服务的地址（含 token）。播放时按「剧名 S01E01」自动匹配；留空则不出弹幕") {
+                SRow("弹幕服务地址", subtitle: "不内置任何源，需自己填弹幕 API 地址（含 token）。播放时按「剧名 S01E01」自动匹配；留空则不出弹幕") {
                     EmptyView()
                 }
                 HStack(spacing: 8) {
@@ -476,7 +476,7 @@ struct SettingsView: View {
                         HStack(spacing: 10) {
                             Circle().fill(cloudReady(s) ? Color.green : Color.orange).frame(width: 8, height: 8)
                             Button(cloudReady(s) ? "重新登录" : "登录") {
-                                showLogin = true
+                                loginSite = s
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -493,8 +493,10 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 10) {
-                Button("打开登录页") { showLogin = true }
-                    .buttonStyle(.borderedProminent)
+                Button("打开登录页") {
+                    loginSite = store.pendingCloud ?? .quark
+                }
+                .buttonStyle(.borderedProminent)
                 Button("刷新状态") { Task { await refresh() } }
                 Spacer()
             }

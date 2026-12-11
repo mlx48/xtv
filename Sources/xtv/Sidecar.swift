@@ -80,7 +80,19 @@ final class Sidecar {
     }
 
     func start() async throws {
-        if await health() { return }
+        if await health() {
+            // 端口上跑的是不是这一版引擎？不是就换掉，免得改了代码还用旧的
+            if await remoteBuild() == localBuild() { return }
+            await shutdownStale()
+        }
+        // 端口被上一版残留的引擎占着：先让它自己退出，避免新代码永远不生效
+        if !portFree() {
+            await shutdownStale()
+            for _ in 0..<20 {
+                if portFree() { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
         guard portFree() else {
             throw NSError(domain: "xtv", code: 18, userInfo: [NSLocalizedDescriptionKey:
                 "端口 \(port) 已被其它程序占用（另一个 xtv 或残留的 xtvd）。\n可执行：lsof -ti :\(port) | xargs kill -9"])
@@ -119,6 +131,64 @@ final class Sidecar {
         }
         throw NSError(domain: "xtv", code: 12, userInfo: [NSLocalizedDescriptionKey:
             "解析引擎启动超时（20s）。日志：\(logURL.path)\n\(Self.tailLog(logURL, 600))"])
+    }
+
+    /// 正在跑的引擎自报的构建号（老版本没有 /version 返回 nil）
+    private func remoteBuild() async -> String? {
+        guard let url = URL(string: "\(baseURL)/version") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let build = obj["build"] as? String else { return nil }
+        return build
+    }
+
+    /// 本地 jar 的构建号（文件修改时间）
+    private func localBuild() -> String? {
+        guard let home = sidecarHome() else { return nil }
+        let path = home + "/xtvd.jar"
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let date = attrs[.modificationDate] as? Date else { return nil }
+        return String(Int64(date.timeIntervalSince1970 * 1000))
+    }
+
+    /// 让占着端口的旧引擎自己退出（只对 xtvd 有 /shutdown 的版本有效）
+    private func shutdownStale() async {
+        guard let url = URL(string: "\(baseURL)/shutdown") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 2
+        _ = try? await URLSession.shared.data(for: req)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        if portFree() { return }
+        // 老版本引擎没有 /shutdown：确认对面确实是 xtvd，再按端口找进程收掉
+        if let probe = URL(string: "\(baseURL)/prefs")?.absoluteString,
+           let (data, _) = try? await URLSession.shared.data(from: URL(string: probe)!),
+           let text = String(data: data, encoding: .utf8),
+           text.contains("\"ok\":true") {
+            let pids = Self.listeners(on: port)
+            for pid in pids { kill(pid, SIGKILL) }
+            for _ in 0..<20 {
+                if portFree() { return }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+    }
+
+    /// 占用端口的进程号（lsof 不可用时返回空）
+    private static func listeners(on port: Int) -> [Int32] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        p.arguments = ["-ti", ":\(port)"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        guard (try? p.run()) != nil else { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(data: data, encoding: .utf8)?
+            .split(separator: "\n")
+            .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) } ?? []
     }
 
     /// 退出 App 时收掉 java 引擎（否则下次启动端口 8765 被占）

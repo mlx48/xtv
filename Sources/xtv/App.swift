@@ -56,9 +56,18 @@ struct ContentView: View {
         .sheet(isPresented: $showSourceManager) { SourceManagerView().environmentObject(store) }
         .sheet(isPresented: $showSettings) { SettingsView().environmentObject(store) }
         .alert("出错了", isPresented: .init(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
+            if let cloud = store.pendingCloud {
+                Button("去登录\(cloud.name)网盘") {
+                    store.errorMessage = nil
+                    store.openCloudLogin = cloud
+                }
+            }
             Button("好", role: .cancel) {}
         } message: {
             Text(store.errorMessage ?? "")
+        }
+        .sheet(item: $store.openCloudLogin) { site in
+            CloudLoginView(site: site).environmentObject(store)
         }
         .alert("直接播放", isPresented: $showDirectPlay) {
             TextField("m3u8 / mp4 链接", text: $directURL)
@@ -636,9 +645,18 @@ struct DetailView: View {
         .padding(20)
         .frame(width: 680, height: 520)
         .alert("出错了", isPresented: .init(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
+            if let cloud = store.pendingCloud {
+                Button("去登录\(cloud.name)网盘") {
+                    store.errorMessage = nil
+                    store.openCloudLogin = cloud
+                }
+            }
             Button("好", role: .cancel) {}
         } message: {
             Text(store.errorMessage ?? "")
+        }
+        .sheet(item: $store.openCloudLogin) { site in
+            CloudLoginView(site: site).environmentObject(store)
         }
     }
 }
